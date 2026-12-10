@@ -60,6 +60,19 @@ enum Command {
 	/// Draw ViewportFrames for another program (r-interface): one JSON request a line on stdin,
 	/// one JSON reply a line on stdout, until stdin closes (docs/viewport-worker.md)
 	ViewportWorker(ViewportWorkerArgs),
+	/// Build and change a Roblox scene in code and render it from a warm renderer: one JSON request a line on
+	/// stdin, one JSON reply a line on stdout, until stdin closes (docs/scene.md)
+	Scene(SceneArgs),
+}
+
+#[derive(clap::Args)]
+struct SceneArgs {
+	/// Use only what is on disk: no downloads
+	#[arg(long)]
+	offline: bool,
+	/// The state dir: caches, and the default folder of frames (<state dir>/scene/<pid>)
+	#[arg(long)]
+	state_dir: Option<PathBuf>,
 }
 
 #[derive(clap::Args)]
@@ -2536,6 +2549,7 @@ fn select_binary_defaults(command: &Command) -> Result<()> {
 			let starter = args.source.as_deref().map(std::path::Path::new).unwrap_or(&exe);
 			output::init_binary(starter, args.state_dir.clone())
 		}
+		Command::Scene(args) => output::init_binary(&exe, args.state_dir.clone()),
 		_ => output::init_binary(&exe, None),
 	}
 }
@@ -2568,6 +2582,11 @@ fn run(command: Command) -> Result<()> {
 		Command::Diff(args) => diff(args),
 		Command::Cost(args) => cost(args),
 		Command::ViewportWorker(args) => r_object::viewport::serve(assets(args.offline)?, &mut ()),
+		Command::Scene(args) => {
+			let assets = assets(args.offline)?;
+			let mut server = r_object::scene_server::SceneServer::new(assets.clone(), output::state_dir(), args.offline);
+			r_object::viewport::serve(assets, &mut server)
+		}
 	}
 }
 

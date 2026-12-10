@@ -34,6 +34,7 @@ pub(crate) mod par;
 pub mod quality;
 pub mod render;
 pub mod scene;
+pub mod scene_server;
 pub mod script;
 pub mod service;
 pub mod studio;
