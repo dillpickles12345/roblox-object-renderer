@@ -886,7 +886,7 @@ fn recorded_device(folder: &std::path::Path) -> Option<String> {
 /// offsets round to whole pixels, as Roblox stores them). A property keeps its type, as in Roblox,
 /// where `Size = "big"` is an error: a value its type cannot take is one here too, never stored (r-object's
 /// readers would draw the property's default, and rbx_binary refuses a GUI holding it: guis::content).
-fn variant(value: &serde_json::Value, existing: Option<&Variant>) -> Result<Variant> {
+pub(crate) fn variant(value: &serde_json::Value, existing: Option<&Variant>) -> Result<Variant> {
 	use rbx_dom_weak::types::{BrickColor, Color3, Color3uint8, ColorSequence, ColorSequenceKeypoint, Content, ContentId, EnumItem, NumberRange, NumberSequence, NumberSequenceKeypoint, Rect, UDim, UDim2, Vector2, Vector3};
 	let numbers = |value: &serde_json::Value| -> Option<Vec<f32>> { value.as_array().map(|array| array.iter().filter_map(nonfinite::number).map(|item| item as f32).collect()) };
 	// "nan", "inf" and "-inf" are numbers where the property is one

@@ -25,6 +25,8 @@ pub mod playback;
 pub mod props;
 pub mod trails;
 pub mod typed_delta;
+pub(crate) mod value;
+pub mod edit;
 
 use std::sync::Arc;
 

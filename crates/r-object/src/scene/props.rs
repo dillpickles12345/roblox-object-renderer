@@ -6,6 +6,8 @@ use rbx_dom_weak::Instance;
 use rbx_dom_weak::types::{CFrame, Variant};
 use rbx_reflection::ReflectionDatabase;
 
+/// The reflection database defaults and `r-object scene`'s checks go by: the one bundled with r-object, the same on every
+/// machine.
 pub fn database() -> &'static ReflectionDatabase<'static> {
 	rbx_reflection_database::get_bundled()
 }

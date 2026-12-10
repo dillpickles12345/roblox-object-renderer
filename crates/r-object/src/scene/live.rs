@@ -830,7 +830,7 @@ impl Live {
 }
 
 /// A scene as text to compare, its lineage in name order (a HashMap's own order differs from map to map).
-fn compared(scene: &Scene) -> String {
+pub(crate) fn compared(scene: &Scene) -> String {
 	use std::fmt::Write;
 	let lineage: std::collections::BTreeMap<_, _> = scene.lineage.iter().collect();
 	// (a name tag tests its occluders as a set: guis.rs NameTag)
