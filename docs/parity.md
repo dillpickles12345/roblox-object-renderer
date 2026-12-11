@@ -35,7 +35,7 @@ r-object compare Map.rbxm --camera-from out/map-cost --views path1-0-far --lod r
 ```
 
 `r-object compare` loads the model into capture Studio with matching camera and lighting, captures Studio's viewport, renders `r-object` at the exact same resolution, and writes:
-- `report.json`: percentage of pixels within `2/255` and `8/255` of Studio per view.
+- `report.json`: percentage of pixels within `2/255` and `8/255` of Studio per view, with where each capture came from (see [Provenance](#provenance)).
 - `studio.png`, `r-object.png`, `diff.png`, and `side-by-side.png`.
 
 To keep comparisons deterministic, `r-object compare` freezes `Beam.TextureSpeed` to `0` and disables Terrain `Clouds` on both sides (Studio clouds drift continuously). Every capture also sets Studio's `Camera.Focus` 1 stud in front of the camera on its view line: Studio's edit camera turns to look at `Focus` before it draws, so one left elsewhere would turn the capture away from the view.
@@ -43,13 +43,25 @@ To keep comparisons deterministic, `r-object compare` freezes `Beam.TextureSpeed
 `r-object compare` and `r-object studio calibrate` set the capture Studio's `settings().Rendering.EditQualityLevel` to 21 (with `r-object compare --lod`, the level's quality) for their captures, read it back and fail if Studio reports another value, and put the previous value back when they finish, after an error too. Studio's default, `Automatic`, draws lower than `r-object` (no neon glow, for example).
 
 **Batch comparison and caching:**
-- Studio captures are cached in `<state dir>/captures` keyed by model, lighting, camera, resolution, Studio version, and material generation, so reruns only re-render `r-object`.
+- Studio captures are cached in `<state dir>/captures` keyed by model, lighting, camera, resolution, Studio version, material generation, and the capture Studio's settings read back when the run starts (`EditQualityLevel`, `MeshPartDetailLevel`, `Lighting.Technology`, window DPI), so reruns only re-render `r-object` and a capture taken under other settings is never reused. Each cached `<key>.png` has a sidecar `<key>.capture.json` saying how it was taken.
 - Set `R_OBJECT_RECAPTURE=1` to force fresh Studio captures.
-- Set `R_OBJECT_CAPTURE_OFFLINE="<version>|<materials>"` to replay cached captures without Studio open.
+- Set `R_OBJECT_CAPTURE_OFFLINE` to a report's `provenance.identity` (`<version>|<materials>|<quality>|<mesh detail>|<technology>|<dpi>`) to replay cached captures without Studio open; `"<version>|<materials>"` alone means edit quality 21, `Level00`, `Unified`, 144 DPI.
 - `r-object`'s side draws GUIs (`BillboardGui` offsets, `SurfaceGui` layout) at the capture Studio's DPI scale, its window's DPI / 96, as Studio does; replayed offline, at `r-object`'s default (the image's height / 744).
 - `tools/parity.py` runs a fixed benchmark (R15/R6 rigs and four classic catalog items by asset ID). `tools/survey.py` compares many instances from one place. Combine `r-object render --ids` with `tools/analysis/part_errors.py` to rank parts by pixel error.
 
 Before and after each capture, `r-object compare` reads back the capture Studio's camera (`CFrame`, `FieldOfView`, `CameraType`) and fails the capture, without caching it, when Studio has moved it from the camera `r-object` set (more than 0.001 studs, about 0.01° of rotation or 0.001° of field of view): Studio's edit camera can turn the camera toward a stray `Camera.Focus` after the camera script returns. To keep it from doing so, the camera script returns only after Studio has drawn a frame with the camera set (`RunService.RenderStepped`, a second at most): Studio then keeps the camera and moves `Focus` onto its view line.
+
+### The canary
+
+The first time a run sets the capture quality (`r-object compare`, `r-object studio calibrate`, and so `tools/parity.py`), it checks the capture Studio first: Studio draws a small fixed scene of its own parts (SmoothPlastic blocks and a ball, a Neon bar, a `PointLight` with shadows, a `BillboardGui` sized in pixels) under `r-object`'s default lighting from a fixed camera, and the capture is compared with the golden kept for that Studio version in `<state dir>/canary/<version>/`. The scene hides what the capture place holds while it is up and puts it back after.
+
+- No golden for the Studio version (or for a changed canary scene) yet: the capture becomes the golden, and the run says so (and how far it is from the previous version's golden).
+- Within the tolerance (99% of pixels within `2/255` and 99.8% within `8/255`): the run goes on.
+- Beyond it: the run fails before capturing, naming what likely changed: the settings Studio reads back otherwise than when the golden was taken (edit quality, DPI / GUI scale, `Lighting.Technology`, mesh detail), else what nothing reads back (Studio drawing below the quality it reports, a debug view left on, a turned camera, a GPU or driver change). The drifted capture is kept beside the golden as `.drift.png`. `--allow-canary-drift` warns and captures anyway; delete the golden to record a new one.
+
+### Provenance
+
+`report.json` has a `provenance` block: the date, the capture Studio's settings read back (Studio version, `EditQualityLevel`, `MeshPartDetailLevel`, `Lighting.Technology`, DPI), the capture identity (for `R_OBJECT_CAPTURE_OFFLINE`), the viewport, the GPU `r-object`'s side drew on, the `r-object` build (commit, whether the checkout was dirty, the executable's BLAKE3), the canary's result, and how many views were captured fresh or came from the cache. Each view's `capture` says whether it was fresh, the cached file, and how it was taken (its sidecar: date, settings, the camera read back after the capture, attempts, `r-object` build). The commit comes from `R_OBJECT_COMMIT` at build time when set, else from `git describe` when `crates/r-object/build.rs` last ran.
 
 ## Measured parity
 

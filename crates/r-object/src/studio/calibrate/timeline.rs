@@ -684,6 +684,8 @@ pub fn capture(session: &mut CaptureSession, camera: &Camera, timeline: &Timelin
 		}
 	}
 	let times_text = studio.luau("local timeline = _G.__r_object_timeline local parts = {} for index, time in timeline.times do parts[index] = string.format('%.6f', time) end return (timeline.done and 'done ' or 'running ') .. table.concat(parts, ',')")?;
+	// the camera as Studio holds it after the timeline, for the capture's sidecar (super::super::provenance)
+	let readback = studio.luau(crate::studio::compare::CAMERA_READBACK).ok().and_then(|read| crate::studio::provenance::CameraReadback::parse(&read).ok());
 	let times: Vec<f32> = times_text.trim().split_once(' ').map(|(_, list)| list).unwrap_or_default().split(',').filter_map(|value| value.trim().parse().ok()).collect();
 	let best = kept
 		.into_iter()
@@ -696,6 +698,7 @@ pub fn capture(session: &mut CaptureSession, camera: &Camera, timeline: &Timelin
 	blank(&mut rgba, width, marker.rect);
 	crate::output::write_png(&cache, width, height, &rgba, true)?;
 	crate::output::write_atomic(&sidecar, serde_json::to_string(&captured)?.as_bytes())?;
+	session.write_record(&cache, 1, readback)?;
 	Ok((rgba, captured))
 }
 

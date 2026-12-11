@@ -362,6 +362,9 @@ struct CompareArgs {
 	/// levels of detail and culling (render --lod): roblox or roblox:<1-21>
 	#[arg(long, value_name = "roblox[:QUALITY]|levels")]
 	lod: Option<String>,
+	/// Capture even when the capture Studio draws the canary scene otherwise than its golden (warns instead of failing)
+	#[arg(long)]
+	allow_canary_drift: bool,
 }
 
 #[derive(Subcommand)]
@@ -394,7 +397,12 @@ enum StudioCommand {
 		code: Option<String>,
 	},
 	/// Run a calibration experiment (out/calibrate/<name>/samples.json)
-	Calibrate { name: String },
+	Calibrate {
+		name: String,
+		/// Capture even when the capture Studio draws the canary scene otherwise than its golden (warns instead of failing)
+		#[arg(long)]
+		allow_canary_drift: bool,
+	},
 	/// Export an instance from any open Studio as a .rbxm (read-only: SerializationService)
 	Export {
 		/// Part of the Studio's name, e.g. "My Place"
@@ -1540,7 +1548,8 @@ fn studio(command: StudioCommand) -> Result<()> {
 			println!("{}", studio.luau(&code)?);
 			Ok(())
 		}
-		StudioCommand::Calibrate { name } => {
+		StudioCommand::Calibrate { name, allow_canary_drift } => {
+			r_object::studio::canary::allow_drift(allow_canary_drift);
 			#[cfg(windows)]
 			{
 				let experiment = r_object::studio::calibrate::experiment(&name)?;
@@ -1622,6 +1631,7 @@ fn compare(args: CompareArgs) -> Result<()> {
 		let gpu = Arc::new(Gpu::new()?);
 		let renderer = Renderer::new(gpu, assets(args.offline)?)?;
 		let lod = args.lod.as_deref().map(r_object::lod::Lod::parse).transpose()?;
+		r_object::studio::canary::allow_drift(args.allow_canary_drift);
 		let options = r_object::studio::compare::CompareOptions { input: args.input, select: args.select, views, out, environment, lod };
 		let report = r_object::studio::compare::run(&renderer, &options)?;
 		println!("{}", serde_json::to_string_pretty(&report)?);

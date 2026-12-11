@@ -10,6 +10,12 @@
 //! And x264 with the `x264` feature (`cfg(r_object_x264)`: video.rs encodes MP4s in the process; without it
 //! through ffmpeg): ror_x264.lib, which vendor/x264/build.py builds, linked from the folder
 //! `R_OBJECT_X264_LIB_DIR` names, for x86_64-pc-windows-msvc only.
+//!
+//! `R_OBJECT_COMMIT`: the commit the build was made from, for the provenance of Studio captures and reports
+//! (studio::provenance): `R_OBJECT_COMMIT` from the build's environment when set (a build without git), else
+//! `git describe --always --dirty --abbrev=12` of the checkout (`-dirty`: uncommitted changes to tracked
+//! files when this script last ran: it runs again when HEAD, the branch or the workspace crates' sources
+//! change, not on every edit elsewhere), else "unknown".
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -159,6 +165,34 @@ fn code(root: &Path, sources: &[PathBuf], crates: &BTreeMap<String, String>, man
 	hash
 }
 
+/// `R_OBJECT_COMMIT` ([module docs](self)), with the files whose change makes it stale watched.
+fn commit(root: &Path, workspace: &Path) -> String {
+	println!("cargo:rerun-if-env-changed=R_OBJECT_COMMIT");
+	if let Some(given) = std::env::var("R_OBJECT_COMMIT").ok().filter(|given| !given.trim().is_empty()) {
+		return given.trim().to_string();
+	}
+	// optional locks off: `describe --dirty` refreshes the index, and a written index would run this again
+	let git = |args: &[&str]| -> Option<String> {
+		let output = std::process::Command::new("git").arg("--no-optional-locks").args(args).current_dir(workspace).output().ok()?;
+		output.status.success().then(|| String::from_utf8_lossy(&output.stdout).trim().to_string()).filter(|text| !text.is_empty())
+	};
+	let Some(described) = git(&["describe", "--always", "--dirty", "--abbrev=12"]) else {
+		return "unknown".to_string();
+	};
+	// HEAD and the branch it names (a commit, a checkout), and the sources a build of r-object compiles
+	let mut watched = vec!["HEAD".to_string()];
+	watched.extend(git(&["symbolic-ref", "-q", "HEAD"]));
+	for name in watched {
+		if let Some(path) = git(&["rev-parse", "--git-path", &name]) {
+			rerun(root, &workspace.join(path));
+		}
+	}
+	for source in ["src", "shaders", "../r-object-mesh/src", "../r-object-image/src", "../r-object-assets/src", "../r-object-archive/src"] {
+		rerun(root, &root.join(source));
+	}
+	described
+}
+
 fn main() {
 	let root = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
 	let workspace = root.join("../..");
@@ -185,6 +219,8 @@ fn main() {
 	gui_crates.extend(closure(&packages, "r-object", &BTreeSet::from(["zstd".to_string()])));
 	let gui = code(&root, &[&image[..], &[root.join("src/render/gui_files.rs")]].concat(), &gui_crates, &manifests);
 	println!("cargo:rustc-env=R_OBJECT_GUI_CODE={gui:016x}");
+
+	println!("cargo:rustc-env=R_OBJECT_COMMIT={}", commit(&root, &workspace));
 
 	println!("cargo::rustc-check-cfg=cfg(r_object_x264)");
 	println!("cargo:rerun-if-env-changed=R_OBJECT_X264_LIB_DIR");
