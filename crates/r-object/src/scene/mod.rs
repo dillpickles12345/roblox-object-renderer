@@ -15,6 +15,7 @@ pub(crate) mod constraints;
 pub mod environment;
 pub mod extract;
 pub mod follow;
+pub mod gltf;
 pub mod guis;
 pub(crate) mod keyframes;
 pub mod legacy;

@@ -67,8 +67,8 @@ fn keys_of(op: &str) -> Option<&'static [&'static str]> {
 		"clone" => &["ref", "as", "parent"],
 		"find" => &["path", "under", "name", "class", "recursive"],
 		"tree" => &["ref", "depth"],
-		"load" => &["path", "bytes", "mode", "parent"],
-		"save" => &["path", "out", "format", "refs"],
+		"load" => &["path", "bytes", "mode", "parent", "scale"],
+		"save" => &["path", "out", "format", "refs", "scale"],
 		_ => return None,
 	})
 }
@@ -594,6 +594,8 @@ pub struct SceneServer {
 	written: VecDeque<(String, PathBuf)>,
 	/// The ffmpeg recordings use, when the host named one (none: [`crate::video::find_ffmpeg`] at `record_start`)
 	ffmpeg: Option<Option<PathBuf>>,
+	/// Where the meshes and images of loaded glTF files are written (`<state dir>/gltf`), each named by its content
+	imports: PathBuf,
 }
 
 /// A request's string field.
@@ -822,13 +824,17 @@ fn camera_json(camera: &Camera) -> Value {
 impl SceneServer {
 	/// A server whose renderer starts with the first `hello` or frame. Default images go under `state_dir`.
 	pub fn new(assets: r_object_assets::Assets, state_dir: PathBuf, offline: bool) -> Self {
-		Self { scenes: HashMap::new(), renderer: None, assets, frames_root: state_dir.join("scene"), offline, frames: 0, written: VecDeque::new(), ffmpeg: None }
+		// plain: a verbatim state dir (`\\?\C:\..`, the default) makes no file:// URI
+		let imports = crate::output::plain_path(&state_dir.join("gltf"));
+		Self { scenes: HashMap::new(), renderer: None, assets, frames_root: state_dir.join("scene"), offline, frames: 0, written: VecDeque::new(), ffmpeg: None, imports }
 	}
 
 	/// A server drawing with `renderer` (a test's, a host's).
 	pub fn with_renderer(renderer: Renderer, state_dir: PathBuf, offline: bool) -> Self {
 		let assets = renderer.assets.clone();
-		Self { scenes: HashMap::new(), renderer: Some(renderer), assets, frames_root: state_dir.join("scene"), offline, frames: 0, written: VecDeque::new(), ffmpeg: None }
+		let mut server = Self::new(assets, state_dir, offline);
+		server.renderer = Some(renderer);
+		server
 	}
 
 	/// Renders naming no file go to `<root>/<pid>` rather than `<state dir>/scene/<pid>`.
@@ -931,7 +937,15 @@ impl SceneServer {
 			"tween_cancel" => tween_cancel(self.state(&scene)?, request),
 			"animate" => animate(self.state(&scene)?, request),
 			"animate_stop" => animate_stop(self.state(&scene)?, request),
-			"create" | "set" | "get" | "destroy" | "clone" | "find" | "tree" | "load" | "save" => {
+			"load" => {
+				let imports = self.imports.clone();
+				load(self.state(&scene)?, request, &imports)
+			}
+			"save" => {
+				let assets = self.assets.clone();
+				save(self.state(&scene)?, request, &assets)
+			}
+			"create" | "set" | "get" | "destroy" | "clone" | "find" | "tree" => {
 				let state = self.state(&scene)?;
 				match op {
 					"create" => create(state, request),
@@ -940,9 +954,7 @@ impl SceneServer {
 					"destroy" => destroy(state, request),
 					"clone" => clone(state, request),
 					"find" => find(state, request),
-					"tree" => tree(state, request),
-					"load" => load(state, request),
-					_ => save(state, request),
+					_ => tree(state, request),
 				}
 			}
 			other => Err(OpError::new("unknown_op", format!("no op {other:?}"))),
@@ -2100,8 +2112,25 @@ fn tree(state: &mut SceneState, request: &Value) -> OpResult {
 	Ok(json!({ "nodes": nodes(state, top, depth.max(1)) }))
 }
 
-fn load(state: &mut SceneState, request: &Value) -> OpResult {
-	let bytes = match (optional_string(request, "path")?, optional_string(request, "bytes")?) {
+/// The extension of a path, lower case.
+fn extension_of(path: &str) -> Option<String> {
+	Path::new(path).extension().and_then(|extension| extension.to_str()).map(str::to_ascii_lowercase)
+}
+
+/// A request's `scale` (metres a stud, for glTF files): None when it names none.
+fn scale_of(request: &Value) -> Result<Option<f32>, OpError> {
+	match request.get("scale") {
+		None | Some(Value::Null) => Ok(None),
+		Some(value) => match value.as_f64() {
+			Some(scale) if scale.is_finite() && scale as f32 > 0.0 && (scale as f32).is_finite() => Ok(Some(scale as f32)),
+			_ => Err(bad(format!("scale is metres a stud, a number above 0 (Roblox's: {}), not {value}", crate::scene::gltf::METRES_PER_STUD)).property("scale")),
+		},
+	}
+}
+
+fn load(state: &mut SceneState, request: &Value, imports: &Path) -> OpResult {
+	let path = optional_string(request, "path")?;
+	let bytes = match (path, optional_string(request, "bytes")?) {
 		(Some(path), None) => std::fs::read(path).map_err(|error| OpError::new("io", format!("reading {path}: {error}")))?,
 		(None, Some(data)) => base64_decode(data).ok_or_else(|| bad("bytes is not base64"))?,
 		_ => return Err(bad("load takes \"path\" or \"bytes\" (base64)")),
@@ -2111,6 +2140,18 @@ fn load(state: &mut SceneState, request: &Value) -> OpResult {
 		"replace" => true,
 		other => return Err(bad(format!("mode is \"add\" or \"replace\", not {other:?}"))),
 	};
+	// a glTF by its extension, or bytes of a .glb or of a .gltf's JSON
+	let gltf = match path {
+		Some(path) => matches!(extension_of(path).as_deref(), Some("glb" | "gltf")),
+		None => bytes.starts_with(b"glTF") || bytes.trim_ascii_start().starts_with(b"{"),
+	};
+	let scale = scale_of(request)?;
+	if gltf {
+		return load_gltf(state, &bytes, path, replace, request, imports, scale);
+	}
+	if scale.is_some() {
+		return Err(bad("scale is for glTF files (.glb, .gltf)").property("scale"));
+	}
 	let parent = if replace { Ref::none() } else { state.resolve_field(request, "parent", Some(state.default_parent()))? };
 	let document = crate::scene::edit::read(&bytes).map_err(|error| OpError::new("load_failed", format!("{error:#}")))?;
 	let tops = state.editor.load(document, parent, replace).map_err(|error| OpError::new("load_failed", format!("{error:#}")))?;
@@ -2123,13 +2164,97 @@ fn load(state: &mut SceneState, request: &Value) -> OpResult {
 	Ok(listing(state, tops))
 }
 
-fn save(state: &mut SceneState, request: &Value) -> OpResult {
+/// A `file://` URI of an absolute path, as content names a local file.
+fn file_uri(path: &Path) -> String {
+	let text = path.display().to_string().replace('\\', "/").replace('%', "%25").replace(' ', "%20");
+	format!("file:///{}", text.trim_start_matches('/'))
+}
+
+/// Writes `bytes` into `folder`, named by their content (FNV-1a and length), once; the file's path.
+fn write_import(folder: &Path, bytes: &[u8], extension: &str) -> Result<PathBuf, OpError> {
+	let mut hash = 0xcbf29ce484222325u64;
+	for byte in bytes {
+		hash ^= *byte as u64;
+		hash = hash.wrapping_mul(0x100000001b3);
+	}
+	let path = folder.join(format!("{hash:016x}-{}.{extension}", bytes.len()));
+	if !path.is_file() {
+		std::fs::create_dir_all(folder).map_err(|error| OpError::new("io", format!("creating {}: {error}", folder.display())))?;
+		crate::output::write_atomic(&path, bytes).map_err(|error| OpError::new("io", format!("{error:#}")))?;
+	}
+	Ok(path)
+}
+
+/// `load` of a `.gltf` / `.glb`: a Model of MeshParts under `parent` (with `replace`, in a new place's Workspace), each
+/// primitive's mesh written as a `version 2.00` FileMesh under the state dir and named by a `file://` MeshId
+/// ([`crate::scene::gltf::import`]).
+fn load_gltf(state: &mut SceneState, bytes: &[u8], path: Option<&str>, replace: bool, request: &Value, imports: &Path, scale: Option<f32>) -> OpResult {
+	use crate::scene::gltf;
+	let folder = path.map(|path| std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path))).and_then(|path| path.parent().map(Path::to_path_buf));
+	let imported = gltf::import(bytes, folder.as_deref(), scale.unwrap_or(gltf::METRES_PER_STUD)).map_err(|error| OpError::new("load_failed", format!("{error:#}")))?;
+	let parent = if replace {
+		state.editor = Editor::new(Kind::Place, true, false);
+		state.refs = RefTable::default();
+		state.streams.clear();
+		state.resolve("Workspace")?
+	} else {
+		state.resolve_field(request, "parent", Some(state.default_parent()))?
+	};
+	let internal = |error: anyhow::Error| OpError::new("internal", format!("{error:#}"));
+	let name = imported.name.clone().or_else(|| path.and_then(|path| Path::new(path).file_stem()).map(|stem| stem.to_string_lossy().into_owned())).unwrap_or_else(|| "glTF".into());
+	let model = state.editor.create("Model", parent).map_err(internal)?;
+	state.editor.rename(model, &name).map_err(internal)?;
+	for part in &imported.parts {
+		let mesh = write_import(imports, &part.mesh, "mesh")?;
+		let mut props = json!({
+			"Name": part.name,
+			"Size": part.size.to_array(),
+			"Color": part.color.to_array(),
+			"Transparency": part.transparency,
+			"Anchored": true,
+			"DoubleSided": part.double_sided,
+			"MeshId": file_uri(&mesh),
+		});
+		if let Some(material) = &part.material {
+			props["Material"] = json!(material);
+		}
+		if let Some((image, extension)) = &part.texture {
+			props["TextureID"] = json!(file_uri(&write_import(imports, image, extension)?));
+		}
+		let (writes, attributes) = plan("MeshPart", None, props.as_object(), None, &|_| None)?;
+		let referent = state.editor.create("MeshPart", model).map_err(internal)?;
+		apply(&mut state.editor, referent, writes, attributes)?;
+		state.editor.set(referent, rbx_dom_weak::ustr("CFrame"), Variant::CFrame(crate::scene::build::cframe(part.cframe))).map_err(internal)?;
+		let size = rbx_dom_weak::types::Vector3::new(part.size.x, part.size.y, part.size.z);
+		state.editor.set(referent, rbx_dom_weak::ustr("InitialSize"), Variant::Vector3(size)).map_err(internal)?;
+	}
+	state.warm = true;
+	let mut reply = listing(state, vec![model]);
+	reply["parts"] = json!(imported.parts.len());
+	if !imported.warnings.is_empty() {
+		reply["warnings"] = json!(imported.warnings);
+	}
+	Ok(reply)
+}
+
+fn save(state: &mut SceneState, request: &Value, assets: &r_object_assets::Assets) -> OpResult {
 	let path = optional_string(request, "path")?;
 	let to_base64 = optional_string(request, "out")? == Some("base64");
-	let format = match optional_string(request, "format")? {
-		Some(name) => Format::from_name(name).ok_or_else(|| bad(format!("format is rbxm, rbxmx, rbxl or rbxlx, not {name:?}")))?,
+	let format_name = optional_string(request, "format")?;
+	let named = format_name.map(|name| name.trim_start_matches('.').to_ascii_lowercase()).or_else(|| path.and_then(extension_of));
+	if named.as_deref() == Some("gltf") {
+		return Err(bad("save writes glTF as one binary file: name it .glb (or format \"glb\")"));
+	}
+	let gltf = named.as_deref() == Some("glb");
+	let scale = scale_of(request)?;
+	if !gltf && scale.is_some() {
+		return Err(bad("scale is for glTF files (.glb)").property("scale"));
+	}
+	let format = match format_name {
+		_ if gltf => Format::Rbxm,
+		Some(name) => Format::from_name(name).ok_or_else(|| bad(format!("format is rbxm, rbxmx, rbxl, rbxlx or glb, not {name:?}")))?,
 		None => match path {
-			Some(path) => Format::of_path(Path::new(path)).ok_or_else(|| bad(format!("{path}: name a format (rbxm, rbxmx, rbxl, rbxlx) or use one as the extension")))?,
+			Some(path) => Format::of_path(Path::new(path)).ok_or_else(|| bad(format!("{path}: name a format (rbxm, rbxmx, rbxl, rbxlx, glb) or use one as the extension")))?,
 			None => Format::Rbxm,
 		},
 	};
@@ -2139,17 +2264,37 @@ fn save(state: &mut SceneState, request: &Value) -> OpResult {
 		Some(other) => return Err(bad(format!("refs is a list of ref strings, not {other}"))),
 	};
 	let mut bytes = Vec::new();
-	state.editor.save(&refs, format, &mut bytes).map_err(|error| OpError::new("io", format!("{error:#}")))?;
-	if to_base64 {
-		return Ok(json!({ "data": base64_encode(&bytes), "bytes": bytes.len() }));
+	let mut extra = Map::new();
+	if gltf {
+		// the parts at or under the instances named (none: every one)
+		let dom = &state.editor.document().dom;
+		let under: Option<HashSet<Ref>> = (!refs.is_empty()).then(|| refs.iter().flat_map(|&referent| std::iter::once(referent).chain(dom.descendants_of(referent).map(|instance| instance.referent()))).collect());
+		let keep = |part: &crate::scene::Part| under.as_ref().is_none_or(|under| part.referent.is_some_and(|referent| under.contains(&referent)));
+		let fetch = |uri: &str| assets.fetch_mesh(uri).map(|fetched| fetched.bytes.clone()).map_err(|error| anyhow::anyhow!("{error}"));
+		let exported = crate::scene::gltf::export(state.editor.frame(), &keep, &fetch, scale.unwrap_or(crate::scene::gltf::METRES_PER_STUD)).map_err(|error| OpError::new("io", format!("{error:#}")))?;
+		bytes = exported.bytes;
+		extra.insert("nodes".into(), json!(exported.nodes));
+		if !exported.warnings.is_empty() {
+			extra.insert("warnings".into(), json!(exported.warnings));
+		}
+	} else {
+		state.editor.save(&refs, format, &mut bytes).map_err(|error| OpError::new("io", format!("{error:#}")))?;
 	}
-	let path = path.ok_or_else(|| bad("save takes \"path\", or \"out\": \"base64\""))?;
-	let path = std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path));
-	if let Some(folder) = path.parent() {
-		std::fs::create_dir_all(folder).map_err(|error| OpError::new("io", format!("creating {}: {error}", folder.display())))?;
+	let mut reply = if to_base64 {
+		json!({ "data": base64_encode(&bytes), "bytes": bytes.len() })
+	} else {
+		let path = path.ok_or_else(|| bad("save takes \"path\", or \"out\": \"base64\""))?;
+		let path = std::path::absolute(path).unwrap_or_else(|_| PathBuf::from(path));
+		if let Some(folder) = path.parent() {
+			std::fs::create_dir_all(folder).map_err(|error| OpError::new("io", format!("creating {}: {error}", folder.display())))?;
+		}
+		crate::output::write_atomic(&path, &bytes).map_err(|error| OpError::new("io", format!("{error:#}")))?;
+		json!({ "path": path, "bytes": bytes.len() })
+	};
+	if let Value::Object(fields) = &mut reply {
+		fields.extend(extra);
 	}
-	crate::output::write_atomic(&path, &bytes).map_err(|error| OpError::new("io", format!("{error:#}")))?;
-	Ok(json!({ "path": path, "bytes": bytes.len() }))
+	Ok(reply)
 }
 
 const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -2496,6 +2641,164 @@ mod tests {
 		assert_eq!(code(&mut server, json!({"op": "stats", "scene": "other"})), "unknown_scene");
 		assert_eq!(base64_decode(&base64_encode(b"r-object scene")).unwrap(), b"r-object scene");
 		assert_eq!(base64_encode(b"ab"), "YWI=");
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A place of a block, a ball, a cylinder, a turned wedge, a Neon part and a half-transparent part: each its ref,
+	/// its box's half size and its position.
+	fn shapes(server: &mut SceneServer) -> Vec<(&'static str, [f32; 3], [f32; 3])> {
+		ok(server, json!({"op": "new"}));
+		let parts = [
+			("block", json!({"Size": [4, 1, 2], "Color": "#ff0000", "Position": [0, 0.5, 0]}), [2.0, 0.5, 1.0], [0.0, 0.5, 0.0]),
+			("ball", json!({"Shape": "Ball", "Size": [2, 2, 2], "Color": "#0000ff", "Position": [3, 1, 0]}), [1.0, 1.0, 1.0], [3.0, 1.0, 0.0]),
+			("cylinder", json!({"Shape": "Cylinder", "Size": [3, 2, 2], "Color": "#00ff00", "Position": [-3.5, 1, 0]}), [1.5, 1.0, 1.0], [-3.5, 1.0, 0.0]),
+			("wedge", json!({"Shape": "Wedge", "Size": [2, 2, 3], "Color": "#ffff00", "Position": [0, 1, -3], "Orientation": [0, 30, 0]}), [1.0, 1.0, 1.5], [0.0, 1.0, -3.0]),
+			("neon", json!({"Size": [1, 3, 1], "Color": "#ff00ff", "Material": "Neon", "Position": [3, 1.5, -3]}), [0.5, 1.5, 0.5], [3.0, 1.5, -3.0]),
+			("glass", json!({"Size": [2, 2, 0.5], "Color": "#00ffff", "Transparency": 0.5, "Position": [-3, 1, -3]}), [1.0, 1.0, 0.25], [-3.0, 1.0, -3.0]),
+		];
+		let mut out = Vec::new();
+		for (name, mut props, half, position) in parts {
+			props["Name"] = json!(name);
+			ok(server, json!({"op": "create", "class": "Part", "ref": name, "props": props}));
+			out.push((name, half, position));
+		}
+		out
+	}
+
+	/// A part's node in an exported glTF, by its path (`Workspace.<name>`).
+	fn node<'a>(document: &'a Value, name: &str) -> &'a Value {
+		document["nodes"].as_array().unwrap().iter().find(|node| node["name"] == json!(format!("Workspace.{name}"))).unwrap_or_else(|| panic!("no node {name}"))
+	}
+
+	/// The scene saved as a .glb: its 12-byte header and two chunks (JSON padded with spaces, then the binary, both
+	/// 4-byte aligned) add up to the file; a node a part, at its position in metres (0.28 a stud), its mesh's POSITION
+	/// bounds the part's box (the ball's and cylinder's too), every accessor inside its view and its bounds the data's;
+	/// Neon glows, Transparency is BLEND alpha, the material's name kept. `scale` and `refs` are taken; a .gltf, a
+	/// scale for a .rbxm and a scale of 0 are refused.
+	#[test]
+	fn a_scene_saves_as_a_glb() {
+		let (mut server, dir) = server("glb");
+		let parts = shapes(&mut server);
+		let file = dir.join("scene.glb");
+		let reply = ok(&mut server, json!({"op": "save", "path": file}));
+		assert_eq!(reply["nodes"], json!(6));
+		assert!(reply.get("warnings").is_none(), "{reply}");
+		let bytes = std::fs::read(&file).unwrap();
+		let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+		assert_eq!((&bytes[..4], word(4), word(8)), (&b"glTF"[..], 2, bytes.len()));
+		let (json_length, bin_at) = (word(12), 20 + word(12));
+		assert_eq!((word(16), json_length % 4), (0x4E4F_534A, 0));
+		assert_eq!((word(bin_at + 4), word(bin_at) % 4, bin_at + 8 + word(bin_at)), (0x004E_4942, 0, bytes.len()));
+		let (document, bin) = crate::scene::gltf::parse_glb(&bytes).unwrap();
+		assert_eq!(document["buffers"][0]["byteLength"].as_u64().unwrap() as usize, bin.len());
+		assert_eq!(document["nodes"].as_array().unwrap().len(), 6);
+		// every accessor within its view, its view within the buffer
+		let views = document["bufferViews"].as_array().unwrap();
+		let floats = |accessor: &Value| -> Vec<f32> {
+			let view = &views[accessor["bufferView"].as_u64().unwrap() as usize];
+			let (offset, length) = (view["byteOffset"].as_u64().unwrap() as usize, view["byteLength"].as_u64().unwrap() as usize);
+			assert!(offset % 4 == 0 && offset + length <= bin.len());
+			bin[offset..offset + length].chunks_exact(4).map(|word| f32::from_le_bytes(word.try_into().unwrap())).collect()
+		};
+		for (name, half, position) in &parts {
+			let node = node(&document, name);
+			let translation: Vec<f32> = node["translation"].as_array().unwrap().iter().map(|value| value.as_f64().unwrap() as f32).collect();
+			assert!(translation.iter().zip(position).all(|(t, p)| (t - p * 0.28).abs() < 1e-5), "{name}: {translation:?}");
+			let primitive = &document["meshes"][node["mesh"].as_u64().unwrap() as usize]["primitives"][0];
+			let accessor = &document["accessors"][primitive["attributes"]["POSITION"].as_u64().unwrap() as usize];
+			let values = floats(accessor);
+			let count = accessor["count"].as_u64().unwrap() as usize;
+			assert_eq!(values.len(), count * 3, "{name}: POSITION's view holds its count");
+			for (key, attribute, width) in [("NORMAL", "VEC3", 3), ("TEXCOORD_0", "VEC2", 2)] {
+				let other = &document["accessors"][primitive["attributes"][key].as_u64().unwrap() as usize];
+				assert_eq!((other["count"].as_u64().unwrap() as usize, other["type"].as_str().unwrap()), (count, attribute));
+				assert_eq!(floats(other).len(), count * width);
+			}
+			let indices = &document["accessors"][primitive["indices"].as_u64().unwrap() as usize];
+			assert_eq!(indices["count"].as_u64().unwrap() % 3, 0);
+			let view = &views[indices["bufferView"].as_u64().unwrap() as usize];
+			let start = view["byteOffset"].as_u64().unwrap() as usize;
+			assert_eq!(indices["componentType"], json!(5123));
+			assert!(bin[start..start + view["byteLength"].as_u64().unwrap() as usize].chunks_exact(2).all(|word| (u16::from_le_bytes([word[0], word[1]]) as usize) < count));
+			for (axis, half) in half.iter().enumerate() {
+				let (min, max) = (accessor["min"][axis].as_f64().unwrap() as f32, accessor["max"][axis].as_f64().unwrap() as f32);
+				let data = values.iter().skip(axis).step_by(3);
+				assert_eq!((min, max), (data.clone().copied().fold(f32::INFINITY, f32::min), data.copied().fold(f32::NEG_INFINITY, f32::max)), "{name}: bounds are the data's");
+				assert!((min + half * 0.28).abs() < 1e-5 && (max - half * 0.28).abs() < 1e-5, "{name} axis {axis}: {min} .. {max}, the part's box {}", half * 0.28);
+			}
+		}
+		let material = |name: &str| &document["materials"][document["meshes"][node(&document, name)["mesh"].as_u64().unwrap() as usize]["primitives"][0]["material"].as_u64().unwrap() as usize];
+		assert_eq!(material("neon")["emissiveFactor"], json!([1.0, 0.0, 1.0]));
+		assert_eq!(material("neon")["extras"]["robloxMaterial"], json!("Neon"));
+		assert!(material("block").get("emissiveFactor").is_none() && material("block").get("alphaMode").is_none());
+		assert_eq!(material("block")["pbrMetallicRoughness"]["baseColorFactor"], json!([1.0, 0.0, 0.0, 1.0]));
+		assert_eq!((material("glass")["alphaMode"].as_str(), material("glass")["pbrMetallicRoughness"]["baseColorFactor"][3].as_f64()), (Some("BLEND"), Some(0.5)));
+		// the turned wedge's rotation: 30 degrees about +Y
+		let rotation: Vec<f32> = node(&document, "wedge")["rotation"].as_array().unwrap().iter().map(|value| value.as_f64().unwrap() as f32).collect();
+		assert!(glam::Quat::from_slice(&rotation).dot(glam::Quat::from_rotation_y(30f32.to_radians())).abs() > 1.0 - 1e-5, "{rotation:?}");
+		// a stud a metre; only the ball
+		let unscaled = crate::scene::gltf::parse_glb(&base64_decode(ok(&mut server, json!({"op": "save", "format": "glb", "out": "base64", "scale": 1}))["data"].as_str().unwrap()).unwrap()).unwrap().0;
+		let block = &unscaled["accessors"][unscaled["meshes"][node(&unscaled, "block")["mesh"].as_u64().unwrap() as usize]["primitives"][0]["attributes"]["POSITION"].as_u64().unwrap() as usize];
+		assert_eq!(block["max"], json!([2.0, 0.5, 1.0]));
+		let ball = ok(&mut server, json!({"op": "save", "format": "glb", "out": "base64", "refs": ["ball"]}));
+		assert_eq!(ball["nodes"], json!(1));
+		assert_eq!(code(&mut server, json!({"op": "save", "path": dir.join("scene.gltf")})), "bad_request");
+		assert_eq!(code(&mut server, json!({"op": "save", "path": dir.join("scene.rbxm"), "scale": 1})), "bad_request");
+		assert_eq!(code(&mut server, json!({"op": "save", "path": file, "scale": 0})), "bad_request");
+		// the meshes of a load are named by plain file:// URIs, from a verbatim state dir too
+		if cfg!(windows) {
+			let verbatim = SceneServer::new(server.assets.clone(), PathBuf::from(r"\\?\C:\state dir"), true);
+			assert_eq!(file_uri(&verbatim.imports.join("m.mesh")), "file:///C:/state%20dir/gltf/m.mesh");
+		}
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// The exported .glb loaded back (MeshParts of `version 2.00` meshes under the state dir) draws the scene's
+	/// silhouette: from the same camera, the pixels something covers and which part covers them match the original
+	/// frame's (shading may differ: the parts are MeshParts of Plastic, Neon and the transparent one's alpha).
+	#[test]
+	fn an_exported_glb_loads_back_and_draws_the_same_silhouette() {
+		let (mut server, dir) = drawing("glb-round-trip");
+		let parts = shapes(&mut server);
+		let (width, height) = (320usize, 240usize);
+		let ids = |server: &mut SceneServer| -> Vec<u32> {
+			let camera = json!({"eye": [5.0, 4.5, 6.0], "target": [0.0, 1.0, -1.5], "fov": 70});
+			ok(server, json!({"op": "render", "view": {"width": width, "height": height, "ids": true}, "camera": camera, "out": {"none": true}}));
+			server.scenes["main"].streams["main"].last.as_ref().unwrap().ids.clone().unwrap()
+		};
+		let original = ids(&mut server);
+		let file = dir.join("scene.glb");
+		ok(&mut server, json!({"op": "save", "path": file}));
+		let loaded = ok(&mut server, json!({"op": "load", "path": file, "mode": "replace"}));
+		assert_eq!((loaded["items"][0]["class"].as_str(), loaded["items"][0]["name"].as_str(), loaded["parts"].as_u64()), (Some("Model"), Some("scene"), Some(parts.len() as u64)));
+		assert!(loaded.get("warnings").is_none(), "{loaded}");
+		let model = loaded["refs"][0].as_str().unwrap().to_string();
+		let found = ok(&mut server, json!({"op": "find", "under": model, "class": "MeshPart"}));
+		assert_eq!(found["refs"].as_array().unwrap().len(), parts.len());
+		let mesh_id = ok(&mut server, json!({"op": "get", "ref": found["refs"][0], "props": ["MeshId"]}))["props"].to_string();
+		assert!(mesh_id.contains("file:///") && mesh_id.contains("/gltf/"), "{mesh_id}");
+		let neon = ok(&mut server, json!({"op": "find", "under": model, "name": "Workspace.neon"}))["refs"][0].clone();
+		assert!(ok(&mut server, json!({"op": "get", "ref": neon, "props": ["Material"]}))["props"].to_string().contains("Neon"));
+		let back = ids(&mut server);
+		let covered = |id: u32| id != 0;
+		let same_cover = original.iter().zip(&back).filter(|(a, b)| covered(**a) == covered(**b)).count();
+		let (in_a, in_b) = (original.iter().filter(|id| covered(**id)).count(), back.iter().filter(|id| covered(**id)).count());
+		let both = original.iter().zip(&back).filter(|(a, b)| covered(**a) && covered(**b)).count();
+		// each original part's pixels: the share the one part most of them came back as covers
+		let mut pairs: HashMap<(u32, u32), usize> = HashMap::new();
+		for (a, b) in original.iter().zip(&back).filter(|(a, b)| covered(**a) && covered(**b)) {
+			*pairs.entry((*a, *b)).or_default() += 1;
+		}
+		let mut best: HashMap<u32, usize> = HashMap::new();
+		for ((a, _), count) in &pairs {
+			let entry = best.entry(*a).or_default();
+			*entry = (*entry).max(*count);
+		}
+		let agree = best.values().sum::<usize>();
+		let (pixels, iou, ids_match) = (same_cover as f64 / (width * height) as f64, both as f64 / (in_a + in_b - both) as f64, agree as f64 / in_a as f64);
+		eprintln!("glTF round trip: {:.3}% of pixels covered alike, coverage IoU {:.3}%, {:.3}% of covered pixels the same part ({in_a} covered before, {in_b} after)", pixels * 100.0, iou * 100.0, ids_match * 100.0);
+		assert!(in_a > width * height / 10, "the scene covers {in_a} pixels");
+		assert!(iou > 0.99 && ids_match > 0.99, "IoU {iou}, ids {ids_match}");
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 

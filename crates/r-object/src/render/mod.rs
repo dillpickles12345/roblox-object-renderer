@@ -744,7 +744,7 @@ fn sort_point(part: &Part) -> Vec3 {
 /// corners 1.3e-6 studs either side of its plane, on a part 100 studs deep draws flat with its decal as
 /// on a thin plate, where stretching by Size / InitialSize tipped it 45 degrees and smeared the decal;
 /// quads 2e-5 studs deep and more are stretched alike in both).
-const MESH_FLAT_EXTENT: f32 = 1e-5;
+pub(crate) const MESH_FLAT_EXTENT: f32 = 1e-5;
 
 /// How the sun's shadow maps are drawn at a graphics quality (notes/render.md "Shadows"): what of them
 /// changes with the level. `SUN_SHADOWS` is quality 21's; a view at a lower level (`ViewRequest::quality`)

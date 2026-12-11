@@ -171,8 +171,8 @@ Some names are **derived**: they are not stored but converted on the way in and 
 | `tree` | `ref` (default `game`), `depth` | `nodes`: `{ref, class, name, children \| childCount}` |
 | `describe` | `class`, `brief` | `class`, `superclass`, `props` (types, defaults, enum items), `derived`; `omitted` when brief |
 | `batch` | `ops`, `atomic` | `results`; on error, `index` |
-| `load` | `path` or `bytes` (base64), `parent`, `mode`: `add` or `replace` | `refs` of what came in, `items`: `{ref, name, class}` |
-| `save` | `path` and/or `format` (`rbxm`, `rbxmx`, `rbxl`, `rbxlx`), `refs` (default the whole scene), `out: "base64"` | `path`, `bytes`, or `data` |
+| `load` | `path` or `bytes` (base64), `parent`, `mode`: `add` or `replace`; `scale` for a glTF ([glTF](#gltf)) | `refs` of what came in, `items`: `{ref, name, class}`; for a glTF `parts` and `warnings` |
+| `save` | `path` and/or `format` (`rbxm`, `rbxmx`, `rbxl`, `rbxlx`, `glb`), `refs` (default the whole scene), `out: "base64"`; `scale` for a `.glb` | `path`, `bytes`, or `data`; for a `.glb` `nodes` and `warnings` |
 | `render` | `view`, `camera`, `stream`, `exact`, `strict`, `out` | `file` or `data` and `format`, `width`, `height`, `camera`, `generation`, `stats`, `warnings`; `time` once stepped, `recording` while the stream records |
 | `pick` | `points` `[[x, y], ..]`, `stream` | `hits`: `{ref, name, class, path, position, distance}` or `null` (sky) |
 | `record_start` | `out` (a `.mp4`, `.webm` or `.gif` path), `view` (as `render`'s), `fps` (30), `camera`, `stream` | `file`, `fps`, `width`, `height`, `encoder` |
@@ -369,6 +369,43 @@ KeyframeSequence in a .rbxm / .rbxmx file. As the clock moves:
 same camera and size first, so a pick never names something that has moved away or been destroyed. `position` is the
 world point on the surface under the pixel, and `distance` is its distance from the camera.
 
+### glTF
+
+`save` to a `.glb` path (or `"format": "glb"`) writes the scene as binary glTF 2.0, which three.js (`GLTFLoader`),
+Blender and other engines read. `load` of a `.gltf` or `.glb` path (or of the bytes of either) reads one back.
+
+- **Units and axes.** Roblox and glTF are both right-handed with +Y up, so axes are copied as they are. Lengths are
+  scaled by `scale`, in metres a stud. The default is 0.28, Roblox's own figure (its
+  [units page](https://create.roblox.com/docs/physics/units) gives a stud as 28 cm); `"scale": 1` writes studs as metres.
+  A Roblox model faces -Z and a glTF asset faces +Z, so a model's front faces away from a glTF viewer's default camera.
+- **Export.** Each drawn part is a node (its CFrame as a translation and a rotation) with a mesh of one primitive: the
+  part's shape in its own space at its size, with positions, normals, texture coordinates and indices. The shapes are
+  those r-object draws: block, ball, cylinder, wedge, corner wedge, and the file mesh of a MeshPart or SpecialMesh, or a union's
+  mesh. A material carries the part's Color and Transparency (base colour alpha, `BLEND` when it is not opaque), Neon as an
+  emissive colour, DoubleSided, and the Roblox material's name in `extras.robloxMaterial`. Roblox's material textures
+  are not written, since they are Roblox's. Images are embedded only when they are local PNG or JPEG files: a MeshPart's
+  TextureID, and Decals and Textures on a block (each a quad on its face). Anything else is left out and named in
+  `warnings`, such as a mesh that cannot be read offline. With `refs`, only the parts at or under those instances are
+  written.
+- **Import.** The default scene's nodes are read with their transforms. Each triangle primitive becomes a MeshPart in a
+  Model named after the file's scene (or the file), under `parent`; with `mode: "replace"`, it goes in a new place's
+  Workspace. A part takes its node's rotation, its vertices are baked into a `version 2.00` mesh about the middle of
+  their box, and its Size and InitialSize are that box. The meshes, and base colour images (embedded, `data:` or beside
+  the `.gltf`), are written under the state dir (`<state dir>/gltf`, named by their content) and named by `file://`
+  content. The material gives Color (base colour), Transparency (`BLEND` alpha), Neon (an emissive colour, or
+  `extras.robloxMaterial`) and DoubleSided. Triangle strips and fans are unrolled; points and lines are left out.
+- **Not read.** A file whose meshes or buffers are Draco- or meshopt-compressed (`KHR_draco_mesh_compression`,
+  `EXT_meshopt_compression`) is refused with `load_failed`, because its geometry cannot be read without them. Write it
+  without compression (three.js `GLTFExporter` does; `gltf-transform copy` or Blender can undo it). Skins, morph targets
+  and animations are left out and named in `warnings`, so a skinned mesh comes in its bind pose. A file that requires
+  another extension is refused. A primitive with a sparse accessor is left out, and an image that is not PNG or JPEG
+  is dropped; each is named in `warnings`.
+
+```json
+{"id": 1, "op": "save", "path": "out/scene.glb"}
+{"id": 2, "op": "load", "path": "models/robot.glb", "parent": "Workspace", "scale": 0.28}
+```
+
 ## Environment switches
 
 - `R_OBJECT_SCENE_KEPT=0`: every frame re-extracts the scene from scratch (the walk is not kept between frames).
@@ -416,6 +453,16 @@ world point on the surface under the pixel, and `distance` is its distance from 
   - A rig built in code (two parts, a Motor6D, an AnimationController) and a two-keyframe KeyframeSequence: the arm at
     `Part0 * C0 * Transform * C1:Inverse()` with Transform halfway between the keys at 0.5 s; fading in and out;
     following its root; back at rest after its end; a looped track at speed 2; `animate_stop`; errors.
+- `scene_server`, glTF:
+  - A place of a block, a ball, a cylinder, a turned wedge, a Neon part and a transparent part saved as a `.glb`: the
+    header and chunks add up to the file, a node a part at its position in metres, each POSITION's bounds the part's
+    box and the data's, accessors inside their views, Neon emissive, BLEND alpha, the wedge's rotation; `scale` and
+    `refs`; a `.gltf`, a scale for a `.rbxm` and a scale of 0 refused.
+  - **Round trip**: that `.glb` loaded back (MeshParts of written meshes) and drawn from the same camera covers the
+    same pixels with the same parts as the original frame (over 99%; shading may differ).
+- `scene::gltf`: a `.gltf` triangle under a scaled, turned and moved node read as a part (metres to studs, normals made,
+  colour and alpha); Draco and meshopt refused, skins and animations warned about, a glow read as Neon; strips and fans.
+- `r-object-mesh` `writer`: a mesh written as `version 2.00` reads back as it was.
 - `scene::keyframes`: Poses eased as their style says (Linear, Constant, Cubic, CubicV2); a rig placing its parts along
   a Motor6D and a Weld.
 - `crates/r-object/tests/scene_protocol.rs`: the binary over stdin, with the same scene saved and drawn by
