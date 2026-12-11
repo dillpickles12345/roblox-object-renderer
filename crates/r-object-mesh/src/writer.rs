@@ -55,7 +55,7 @@ mod tests {
 			tangents: vec![[1.0, 0.0, 0.0, 1.0]; 3],
 			colors: vec![[255, 0, 0, 255], [0, 255, 0, 128], [0, 0, 255, 0]],
 			indices: vec![0, 1, 2],
-			lods: vec![0..3],
+			lods: std::iter::once(0..3).collect(),
 			..Mesh::default()
 		};
 		let bytes = encode_v2(&mesh).unwrap();
@@ -74,7 +74,7 @@ mod tests {
 		let read = crate::decode_mesh(&encode_v2(&plain).unwrap()).unwrap();
 		assert!(!crate::validate::tangents_usable(&read));
 		assert_eq!(read.colors, vec![[255; 4]; 3]);
-		let broken = Mesh { indices: vec![0, 1, 3], lods: vec![0..3], ..mesh };
+		let broken = Mesh { indices: vec![0, 1, 3], lods: std::iter::once(0..3).collect(), ..mesh };
 		assert!(encode_v2(&broken).is_err());
 	}
 }
