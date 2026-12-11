@@ -97,7 +97,7 @@ fn unknown_property(class: &ClassDescriptor<'static>, name: &str) -> ValueError 
 }
 
 /// The name among `candidates` nearest `wanted`: the same but for case, else within a third of its length in edits.
-fn nearest<'a>(wanted: &str, candidates: impl Iterator<Item = &'a str>) -> Option<String> {
+pub(crate) fn nearest<'a>(wanted: &str, candidates: impl Iterator<Item = &'a str>) -> Option<String> {
 	let lower = wanted.to_ascii_lowercase();
 	let mut best: Option<(usize, &str)> = None;
 	for candidate in candidates {

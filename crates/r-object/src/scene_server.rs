@@ -8,7 +8,7 @@
 //! loop ([`crate::viewport::serve`]), which routes every request with an `"op"` here and keeps the rest (ViewportFrame
 //! snapshots, `{"command": "asset"}`) as they were.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -29,6 +29,66 @@ pub const PROTOCOL: u64 = 1;
 
 /// The largest image a render may ask for, per axis.
 pub const MAX_SIZE: u32 = 8192;
+
+/// How many of the renders written to the default place (`<state dir>/scene/<pid>`) are kept: the newest.
+pub const KEPT_FRAMES: usize = 8;
+
+/// The keys each op reads, besides `id`, `op` and `scene`: any other is refused, naming the nearest.
+fn keys_of(op: &str) -> Option<&'static [&'static str]> {
+	Some(match op {
+		"hello" => &["protocol"],
+		"new" => &["kind", "lighting", "materials"],
+		"describe" => &["class"],
+		"batch" => &["ops", "atomic"],
+		"close" | "stats" | "release" => &[],
+		"render" => &["view", "camera", "stream", "exact", "strict", "out"],
+		"pick" => &["points", "stream"],
+		"create" => &["class", "parent", "ref", "props", "attributes"],
+		"set" => &["ref", "props", "attributes"],
+		"get" => &["ref", "props"],
+		"destroy" => &["ref"],
+		"clone" => &["ref", "as", "parent"],
+		"find" => &["path", "under", "name", "class", "recursive"],
+		"tree" => &["ref", "depth"],
+		"load" => &["path", "bytes", "mode", "parent"],
+		"save" => &["path", "out", "format", "refs"],
+		_ => return None,
+	})
+}
+
+const OPS: [&str; 18] = ["hello", "new", "describe", "batch", "close", "stats", "release", "render", "pick", "create", "set", "get", "destroy", "clone", "find", "tree", "load", "save"];
+
+/// The ops an atomic batch may hold: edits it checks whole before applying any, and reads.
+const ATOMIC_OPS: [&str; 9] = ["create", "set", "get", "destroy", "clone", "find", "tree", "describe", "stats"];
+
+/// Refuses an op no one has, and a key `op` does not read (`"parnet"`), with the nearest as the hint.
+fn check_keys(op: &str, request: &Value) -> Result<(), OpError> {
+	let Some(keys) = keys_of(op) else {
+		let mut error = OpError::new("unknown_op", format!("no op {op:?}"));
+		error.hint = value::nearest(op, OPS.iter().copied()).map(String::into_boxed_str);
+		return Err(error);
+	};
+	for key in request.as_object().into_iter().flat_map(|map| map.keys()) {
+		if matches!(key.as_str(), "id" | "op" | "scene") || keys.contains(&key.as_str()) {
+			continue;
+		}
+		let mut error = bad(format!("{op} has no key {key:?} (it reads {})", keys.iter().chain(&["id", "scene"]).map(|key| format!("{key:?}")).collect::<Vec<_>>().join(", ")));
+		error.hint = value::nearest(key, keys.iter().copied().chain(["id", "op", "scene"])).map(String::into_boxed_str);
+		return Err(error);
+	}
+	Ok(())
+}
+
+/// Whether `referent` is the root or a service (Workspace, Lighting, ..): neither is destroyed or moved.
+fn is_service(editor: &Editor, referent: Ref) -> bool {
+	let dom = &editor.document().dom;
+	referent == dom.root_ref() || dom.get_by_ref(referent).is_some_and(|instance| props::database().classes.get(instance.class.as_str()).is_some_and(|class| class.tags.contains(&rbx_reflection::ClassTag::Service)))
+}
+
+fn fixed(editor: &Editor, referent: Ref, name: &str, what: &str) -> OpError {
+	let class = editor.document().dom.get_by_ref(referent).map_or("DataModel", |instance| instance.class.as_str());
+	OpError::new("read_only", format!("{name} is {}: it cannot be {what}", if referent == editor.document().dom.root_ref() { "the root".to_string() } else { format!("a service ({class})") })).on(name)
+}
 
 /// A refused request: one of the protocol's error codes (docs/scene.md) and what it was about.
 #[derive(Debug, Default)]
@@ -157,11 +217,13 @@ impl RefTable {
 }
 
 /// What a stream keeps between its frames: the clip's history, its last camera and its last frame's camera, size and
-/// ids (`pick` reads them).
+/// ids (`pick` reads them), and the assets its frames are drawn without.
 struct Stream {
 	clip: ClipKept,
 	camera: Option<CameraSpec>,
 	last: Option<Last>,
+	/// A kept frame says an asset is missing on the frame that first meets it alone: later ones draw on without it
+	missing: Vec<String>,
 }
 
 struct Last {
@@ -174,7 +236,18 @@ struct Last {
 
 impl Stream {
 	fn new() -> Self {
-		Self { clip: ClipKept::live(), camera: None, last: None }
+		Self { clip: ClipKept::live(), camera: None, last: None, missing: Vec::new() }
+	}
+
+	/// Lets go of its GPU history and its last frame's ids and depth: the next frame starts its history again, a pick
+	/// draws the ids anew.
+	fn release(&mut self) {
+		self.clip = ClipKept::live();
+		self.missing.clear();
+		if let Some(last) = &mut self.last {
+			last.ids = None;
+			last.depth = None;
+		}
 	}
 }
 
@@ -211,6 +284,242 @@ impl SceneState {
 	}
 }
 
+/// An instance as an atomic batch's check sees it: one of the scene's, or the one an earlier op of the batch makes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Node {
+	Real(Ref),
+	Made(usize),
+}
+
+/// A scene as an atomic batch's earlier ops would leave it, over the scene as it is ([`SceneServer::validate`]): what
+/// they make, move and destroy.
+#[derive(Default)]
+struct Planned {
+	/// The refs the ops give what they make
+	names: HashMap<String, Node>,
+	/// What they make: its class, and a stand-in referent for converting a value that names it
+	made: Vec<(String, Ref)>,
+	/// Parents set (`None`: nil)
+	parents: HashMap<Node, Option<Node>>,
+	destroyed: HashSet<Node>,
+}
+
+impl Planned {
+	fn parent(&self, state: &SceneState, node: Node) -> Option<Node> {
+		if let Some(parent) = self.parents.get(&node) {
+			return *parent;
+		}
+		match node {
+			Node::Real(referent) => state.editor.document().dom.get_by_ref(referent).map(|instance| instance.parent()).filter(|parent| parent.is_some()).map(Node::Real),
+			Node::Made(_) => None,
+		}
+	}
+
+	/// Where `node` ends up, going up its parents: `Some(true)` in the world, `Some(false)` out of it (a Parent of nil
+	/// on the way), `None` destroyed.
+	fn fate(&self, state: &SceneState, node: Node) -> Option<bool> {
+		let dom = &state.editor.document().dom;
+		let mut current = Some(node);
+		while let Some(node) = current {
+			if self.destroyed.contains(&node) {
+				return None;
+			}
+			if let Node::Real(referent) = node {
+				if referent == dom.root_ref() {
+					return Some(true);
+				}
+				if referent == state.editor.graveyard() || dom.get_by_ref(referent).is_none() {
+					return None;
+				}
+				if state.editor.is_holder(referent) {
+					return Some(false);
+				}
+			}
+			current = self.parent(state, node);
+		}
+		Some(false)
+	}
+
+	fn resolve(&self, state: &SceneState, name: &str) -> Result<Node, OpError> {
+		let node = match self.names.get(name) {
+			Some(node) => *node,
+			None => Node::Real(state.resolve(name)?),
+		};
+		if self.fate(state, node).is_none() {
+			return Err(OpError::new("unknown_ref", format!("no instance {name:?}: an earlier op of the batch destroys it")).on(name));
+		}
+		Ok(node)
+	}
+
+	/// [`SceneState::resolve_field`] over the batch.
+	fn resolve_field(&self, state: &SceneState, request: &Value, key: &str, default: Option<&str>) -> Result<Node, OpError> {
+		match (request.get(key), default) {
+			(Some(Value::String(name)), _) => self.resolve(state, name),
+			(None | Some(Value::Null), Some(name)) => self.resolve(state, name),
+			(None | Some(Value::Null), None) => Err(bad(format!("missing \"{key}\""))),
+			(Some(other), _) => Err(bad(format!("\"{key}\" is a ref string, not {other}"))),
+		}
+	}
+
+	/// The referent a value naming `text` converts to: a stand-in for what the batch makes.
+	fn referent(&self, state: &SceneState, text: &str) -> Option<Ref> {
+		self.resolve(state, text).ok().map(|node| match node {
+			Node::Real(referent) => referent,
+			Node::Made(index) => self.made[index].1,
+		})
+	}
+
+	fn node_of(&self, referent: Ref) -> Node {
+		self.made.iter().position(|(_, stand_in)| *stand_in == referent).map_or(Node::Real(referent), Node::Made)
+	}
+
+	fn class(&self, state: &SceneState, node: Node) -> String {
+		match node {
+			Node::Real(referent) => state.editor.document().dom.get_by_ref(referent).map(|instance| instance.class.to_string()).unwrap_or_default(),
+			Node::Made(index) => self.made[index].0.clone(),
+		}
+	}
+
+	fn name_new(&self, state: &SceneState, name: &str) -> Result<(), OpError> {
+		state.refs.check_new(name)?;
+		if self.names.contains_key(name) {
+			return Err(OpError::new("ref_taken", format!("the ref {name:?} is taken")).on(name));
+		}
+		Ok(())
+	}
+
+	fn make(&mut self, class: String, parent: Option<Node>, name: Option<&str>) -> Node {
+		let node = Node::Made(self.made.len());
+		self.made.push((class, Ref::new()));
+		self.parents.insert(node, parent);
+		if let Some(name) = name {
+			self.names.insert(name.to_string(), node);
+		}
+		node
+	}
+
+	/// The Parent writes among `writes`, as `node` (named `name`) would take them.
+	fn reparent(&mut self, state: &SceneState, node: Node, name: &str, writes: &[Write]) -> Result<(), OpError> {
+		for write in writes {
+			let Write::Parent(parent) = write else { continue };
+			if let Node::Real(referent) = node
+				&& is_service(&state.editor, referent)
+			{
+				return Err(fixed(&state.editor, referent, name, "moved").property("Parent"));
+			}
+			let parent = (!parent.is_none()).then(|| self.node_of(*parent));
+			let mut above = parent;
+			while let Some(current) = above {
+				if current == node {
+					return Err(OpError::new("cycle", format!("{name} cannot go under itself or its descendants")).on(name).property("Parent"));
+				}
+				above = self.parent(state, current);
+			}
+			self.parents.insert(node, parent);
+		}
+		Ok(())
+	}
+
+	/// Checks one op of an atomic batch against the scene as the ops before it leave it, and takes in what it does.
+	fn check(&mut self, state: &SceneState, op: &str, request: &Value) -> Result<(), OpError> {
+		match op {
+			"create" => {
+				let class = string(request, "class")?;
+				if !value::class_exists(class) {
+					return Err(value::unknown_class(class).into());
+				}
+				let parent = self.resolve_field(state, request, "parent", Some(state.default_parent()))?;
+				let name = optional_string(request, "ref")?;
+				if let Some(name) = name {
+					self.name_new(state, name)?;
+				}
+				let (writes, _) = plan(class, None, object(request, "props")?, object(request, "attributes")?, &|text| self.referent(state, text))?;
+				let node = self.make(class.to_string(), Some(parent), name);
+				self.reparent(state, node, name.unwrap_or(class), &writes)?;
+			}
+			"set" => {
+				let name = string(request, "ref")?;
+				let node = self.resolve(state, name)?;
+				let instance = match node {
+					Node::Real(referent) => state.editor.document().dom.get_by_ref(referent),
+					Node::Made(_) => None,
+				};
+				let (writes, _) = plan(&self.class(state, node), instance, object(request, "props")?, object(request, "attributes")?, &|text| self.referent(state, text)).map_err(|error| error.on(name))?;
+				self.reparent(state, node, name, &writes)?;
+			}
+			"get" => {
+				let name = string(request, "ref")?;
+				let class = self.class(state, self.resolve(state, name)?);
+				for property in wanted(request)?.into_iter().flatten() {
+					readable(&class, &property).map_err(|error| error.on(name))?;
+				}
+			}
+			"destroy" => {
+				let name = string(request, "ref")?;
+				let node = self.resolve(state, name)?;
+				if let Node::Real(referent) = node
+					&& is_service(&state.editor, referent)
+				{
+					return Err(fixed(&state.editor, referent, name, "destroyed"));
+				}
+				self.destroyed.insert(node);
+			}
+			"clone" => {
+				let name = string(request, "ref")?;
+				let node = self.resolve(state, name)?;
+				let parent = match request.get("parent") {
+					None | Some(Value::Null) => self.parent(state, node),
+					Some(_) => Some(self.resolve_field(state, request, "parent", None)?),
+				};
+				if parent.is_none_or(|parent| self.fate(state, parent) != Some(true)) {
+					return Err(bad("clone: name a parent in the world").on(name));
+				}
+				let alias = optional_string(request, "as")?;
+				if let Some(alias) = alias {
+					self.name_new(state, alias)?;
+				}
+				self.make(self.class(state, node), parent, alias);
+			}
+			"find" => match optional_string(request, "path")? {
+				Some(path) => {
+					crate::scene::load::split_path(path).map_err(|error| bad(format!("path {path:?}: {error:#}")))?;
+				}
+				None => {
+					self.resolve_field(state, request, "under", Some("game"))?;
+					optional_string(request, "name")?;
+					optional_string(request, "class")?;
+				}
+			},
+			"tree" => {
+				self.resolve_field(state, request, "ref", Some("game"))?;
+			}
+			_ => {}
+		}
+		Ok(())
+	}
+}
+
+/// The names a `get` asks for; `None`: every stored one.
+fn wanted(request: &Value) -> Result<Option<Vec<String>>, OpError> {
+	match request.get("props") {
+		Some(Value::Array(names)) => Ok(Some(names.iter().map(|name| name.as_str().map(str::to_string).ok_or_else(|| bad("props is a list of names"))).collect::<Result<_, _>>()?)),
+		None | Some(Value::Null) => Ok(None),
+		Some(other) => Err(bad(format!("props is a list of names, not {other}"))),
+	}
+}
+
+/// Whether `get` reads `name` on a `class`: a derived name, or a stored property.
+fn readable(class: &str, name: &str) -> Result<(), OpError> {
+	if matches!(name, "Name" | "ClassName" | "Parent") || (matches!(name, "Position" | "Orientation" | "Rotation" | "BrickColor") && props::class_is_a(class, "BasePart")) {
+		return Ok(());
+	}
+	match value::stored_name(class, name) {
+		Ok(Some(_)) => Ok(()),
+		Ok(None) => Err(OpError::new("read_only", format!("{class}.{name} is not stored, so the scene has no value for it")).property(name)),
+		Err(error) => Err(OpError::from(error).property(name)),
+	}
+}
+
 /// The scenes of an `r-object scene` process and the renderer they share (module docs).
 pub struct SceneServer {
 	scenes: HashMap<String, SceneState>,
@@ -219,6 +528,8 @@ pub struct SceneServer {
 	state_dir: PathBuf,
 	offline: bool,
 	frames: u64,
+	/// The renders written to the default place, oldest first, and the scene of each ([`KEPT_FRAMES`])
+	written: VecDeque<(String, PathBuf)>,
 }
 
 /// A request's string field.
@@ -318,12 +629,19 @@ fn view_of(request: &Value) -> Result<ViewRequest, OpError> {
 	Ok(view)
 }
 
-/// The Workspace's CurrentCamera as a camera spec, once its CFrame is set; otherwise the default orbit.
-fn current_camera(editor: &Editor) -> CameraSpec {
-	match editor.current_camera() {
-		Some(camera) => instance_camera(editor, camera).unwrap_or_default(),
-		None => CameraSpec::default(),
-	}
+/// The Workspace's CurrentCamera as a camera spec, once its CFrame is set; otherwise the default orbit, which frames the
+/// scene's bounds, and a warning saying why.
+fn current_camera(editor: &Editor) -> (CameraSpec, Option<String>) {
+	let why = match editor.current_camera() {
+		Some(camera) => match instance_camera(editor, camera) {
+			Some(spec) => return (spec, None),
+			None => "the CurrentCamera's CFrame is not set",
+		},
+		None if editor.service("Workspace").is_none() => "a model scene has no CurrentCamera",
+		None => "the Workspace has no CurrentCamera (nil, or destroyed)",
+	};
+	let warning = format!("no usable camera: {why}; drawn from the default orbit framing the scene (set the Camera's CFrame, or pass \"camera\")");
+	(CameraSpec::default(), Some(warning))
 }
 
 /// A Camera instance's CFrame and FieldOfView (vertical degrees, in Roblox's 1-120 as a ViewportFrame's camera is
@@ -346,13 +664,18 @@ fn camera_json(camera: &Camera) -> Value {
 impl SceneServer {
 	/// A server whose renderer starts with the first `hello` or frame. Default images go under `state_dir`.
 	pub fn new(assets: r_object_assets::Assets, state_dir: PathBuf, offline: bool) -> Self {
-		Self { scenes: HashMap::new(), renderer: None, assets, state_dir, offline, frames: 0 }
+		Self { scenes: HashMap::new(), renderer: None, assets, state_dir, offline, frames: 0, written: VecDeque::new() }
 	}
 
 	/// A server drawing with `renderer` (a test's, a host's).
 	pub fn with_renderer(renderer: Renderer, state_dir: PathBuf, offline: bool) -> Self {
 		let assets = renderer.assets.clone();
-		Self { scenes: HashMap::new(), renderer: Some(renderer), assets, state_dir, offline, frames: 0 }
+		Self { scenes: HashMap::new(), renderer: Some(renderer), assets, state_dir, offline, frames: 0, written: VecDeque::new() }
+	}
+
+	/// Where renders go when a request names no file: `<state dir>/scene/<pid>`, removed when the server goes.
+	fn frames_dir(&self) -> PathBuf {
+		self.state_dir.join("scene").join(std::process::id().to_string())
 	}
 
 	/// The renderer, opened on first use.
@@ -370,6 +693,14 @@ impl SceneServer {
 		let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.dispatch(request, None)));
 		let outcome = outcome.unwrap_or_else(|panic| {
 			let message = panic.downcast_ref::<String>().cloned().or_else(|| panic.downcast_ref::<&str>().map(|text| text.to_string())).unwrap_or_else(|| "a panic".into());
+			// what the walks and the GPU keep between frames may be half made: every scene is drawn anew
+			for state in self.scenes.values_mut() {
+				state.editor.rebuild();
+				state.warm = true;
+				for stream in state.streams.values_mut() {
+					stream.release();
+				}
+			}
 			Err(OpError::new("internal", message))
 		});
 		match outcome {
@@ -390,6 +721,11 @@ impl SceneServer {
 			return Err(bad("a request is a JSON object"));
 		}
 		let op = string(request, "op")?;
+		#[cfg(test)]
+		if op == "panic for a test" {
+			panic!("a test's panic");
+		}
+		check_keys(op, request)?;
 		let scene = optional_string(request, "scene")?.or(scene).unwrap_or("main").to_string();
 		match op {
 			"hello" => self.hello(request),
@@ -398,6 +734,12 @@ impl SceneServer {
 			"batch" => self.batch(&scene, request),
 			"close" => {
 				self.scenes.remove(&scene).ok_or_else(|| OpError::new("unknown_scene", format!("no scene {scene:?}")))?;
+				self.written.retain(|(of, path)| {
+					if *of == scene {
+						let _ = std::fs::remove_file(path);
+					}
+					*of != scene
+				});
 				Ok(json!({}))
 			}
 			"stats" => self.stats(&scene),
@@ -472,7 +814,12 @@ impl SceneServer {
 
 	fn batch(&mut self, scene: &str, request: &Value) -> OpResult {
 		let ops = request.get("ops").and_then(Value::as_array).ok_or_else(|| bad("missing \"ops\" (an array of requests)"))?;
-		if request.get("atomic").and_then(Value::as_bool).unwrap_or(false) {
+		let atomic = match request.get("atomic") {
+			None | Some(Value::Null) => false,
+			Some(Value::Bool(atomic)) => *atomic,
+			Some(other) => return Err(bad(format!("\"atomic\" is true or false, not {other}"))),
+		};
+		if atomic {
 			self.validate(scene, ops)?;
 		}
 		let mut results = Vec::with_capacity(ops.len());
@@ -489,62 +836,38 @@ impl SceneServer {
 		Ok(json!({ "results": results }))
 	}
 
-	/// Checks a batch's ops before any is applied: their ops, refs (those made earlier in the batch too), classes,
-	/// properties and values.
+	/// Checks an atomic batch's ops before any is applied, each against the scene as the ops before it leave it
+	/// ([`Planned`]): their ops and keys, refs (those made earlier in the batch too, not those destroyed earlier),
+	/// classes, properties, values and parents (no cycles, no service moved). Ops that cannot be checked so or have
+	/// effects outside the scene (load, save, render, pick, new, close, ..) are refused.
 	fn validate(&mut self, scene: &str, ops: &[Value]) -> Result<(), OpError> {
-		let mut made: HashMap<String, (String, Ref)> = HashMap::new();
+		let mut planned: HashMap<String, Planned> = HashMap::new();
 		for (index, op) in ops.iter().enumerate() {
 			let at = |mut error: OpError| {
 				error.index = Some(index);
 				error
 			};
-			let name = string(op, "op").map_err(at)?;
-			let scene = optional_string(op, "scene").map_err(at)?.unwrap_or(scene).to_string();
-			if !["create", "set", "get", "destroy", "clone", "find", "tree", "load", "save", "render", "pick", "describe", "hello", "new", "stats", "release", "close"].contains(&name) {
-				return Err(at(OpError::new("unknown_op", format!("no op {name:?}"))));
+			if !op.is_object() {
+				return Err(at(bad("a request is a JSON object")));
 			}
-			if !matches!(name, "create" | "set" | "get" | "destroy" | "clone") {
+			let name = string(op, "op").map_err(at)?;
+			if name == "batch" {
+				return Err(at(bad("a batch cannot hold a batch")));
+			}
+			check_keys(name, op).map_err(at)?;
+			if !ATOMIC_OPS.contains(&name) {
+				return Err(at(bad(format!("an atomic batch holds edits and reads ({}), not {name:?}, which is not undone if a later op fails", ATOMIC_OPS.join(", ")))));
+			}
+			if name == "describe" {
+				value::describe(string(op, "class").map_err(at)?).map_err(|error| at(error.into()))?;
 				continue;
 			}
-			let state = self.state(&scene).map_err(at)?;
-			let refs = |text: &str| state.refs.resolve(&state.editor, text).or_else(|| made.get(text).map(|(_, referent)| *referent));
-			let target = |key: &str, default: Option<&str>| -> Result<(String, Option<Ref>), OpError> {
-				let text = match op.get(key) {
-					Some(Value::String(text)) => text.as_str(),
-					None | Some(Value::Null) if default.is_some() => default.unwrap_or_default(),
-					_ => return Err(bad(format!("missing \"{key}\""))),
-				};
-				if let Some((class, _)) = made.get(text) {
-					return Ok((class.clone(), None));
-				}
-				let referent = state.resolve(text)?;
-				Ok((state.editor.document().dom.get_by_ref(referent).map(|instance| instance.class.to_string()).unwrap_or_default(), Some(referent)))
-			};
-			match name {
-				"create" => {
-					let class = string(op, "class").map_err(at)?;
-					if !value::class_exists(class) {
-						return Err(at(value::unknown_class(class).into()));
-					}
-					target("parent", Some(state.default_parent())).map_err(at)?;
-					plan(class, None, object(op, "props").map_err(at)?, object(op, "attributes").map_err(at)?, &refs).map_err(at)?;
-					if let Some(text) = optional_string(op, "ref").map_err(at)? {
-						state.refs.check_new(text).map_err(at)?;
-						if made.contains_key(text) {
-							return Err(at(OpError::new("ref_taken", format!("the ref {text:?} is taken")).on(text)));
-						}
-						made.insert(text.to_string(), (class.to_string(), Ref::new()));
-					}
-				}
-				"set" => {
-					let (class, referent) = target("ref", None).map_err(at)?;
-					let instance = referent.and_then(|referent| state.editor.document().dom.get_by_ref(referent));
-					plan(&class, instance, object(op, "props").map_err(at)?, object(op, "attributes").map_err(at)?, &refs).map_err(at)?;
-				}
-				_ => {
-					target("ref", None).map_err(at)?;
-				}
+			let scene = optional_string(op, "scene").map_err(at)?.unwrap_or(scene).to_string();
+			let state: &SceneState = self.state(&scene).map_err(at)?;
+			if name == "stats" {
+				continue;
 			}
+			planned.entry(scene).or_default().check(state, name, op).map_err(at)?;
 		}
 		Ok(())
 	}
@@ -562,16 +885,22 @@ impl SceneServer {
 	/// Gives back what is kept for the next frames: the renderer's leftovers and each stream's history (the next frame
 	/// of a stream starts its history again). The scenes stay.
 	pub fn release(&mut self) {
+		self.release_kept();
+		self.assets.release_memory();
+		crate::release_free_memory();
+	}
+
+	/// The renderer's leftovers (prepared parts, materials, shadows, staging) and each stream's GPU history and last ids
+	/// and depth. The GPU device, the textures and the scenes stay.
+	fn release_kept(&mut self) {
 		if let Some(renderer) = &self.renderer {
 			renderer.release_idle();
 		}
 		for state in self.scenes.values_mut() {
 			for stream in state.streams.values_mut() {
-				stream.clip = ClipKept::live();
+				stream.release();
 			}
 		}
-		self.assets.release_memory();
-		crate::release_free_memory();
 	}
 
 	fn render(&mut self, scene: &str, request: &Value) -> OpResult {
@@ -583,13 +912,18 @@ impl SceneServer {
 		self.open_renderer()?;
 		self.frames += 1;
 		let frame_number = self.frames;
-		let default_out = self.state_dir.join("scene").join(std::process::id().to_string()).join(format!("frame-{frame_number}.png"));
+		let default_out = self.frames_dir().join(format!("frame-{frame_number}.png"));
 		self.state(scene)?;
 		let renderer = self.renderer.as_ref().expect("opened above");
 		let state = self.scenes.get_mut(scene).expect("made above");
 		let stream_camera = state.streams.get(&stream_name).and_then(|stream| stream.camera.clone());
+		let mut warnings: Vec<String> = Vec::new();
 		view.camera = match request.get("camera") {
-			None | Some(Value::Null) => current_camera(&state.editor),
+			None | Some(Value::Null) => {
+				let (camera, why) = current_camera(&state.editor);
+				warnings.extend(why);
+				camera
+			}
 			Some(Value::String(word)) if word == "stream" => stream_camera.ok_or_else(|| bad(format!("stream {stream_name:?} has no camera yet")))?,
 			Some(Value::Object(map)) if map.contains_key("instance") => {
 				let name = map["instance"].as_str().ok_or_else(|| bad("camera.instance is a ref string"))?;
@@ -604,7 +938,6 @@ impl SceneServer {
 		let generation = state.editor.generation();
 		let scene_ref = state.editor.frame();
 		let walk_ms = walk_started.elapsed().as_secs_f64() * 1000.0;
-		let mut warnings: Vec<String> = Vec::new();
 		let warm_started = Instant::now();
 		if state.warm {
 			renderer.assets.warm(&crate::render::downloads(scene_ref), &crate::render::transcode_packs);
@@ -627,8 +960,18 @@ impl SceneServer {
 		warnings.extend(stats.warnings.iter().cloned());
 		let (stepped, remade) = (state.editor.stepped, state.editor.remade);
 		warnings.extend(state.editor.take_warnings());
-		if strict && !stats.missing.is_empty() {
-			return Err(OpError::new("missing_assets", format!("assets unavailable: {}", stats.missing.join("; "))));
+		// a kept frame names a missing asset on the frame that first meets it alone, and draws on without it after: the
+		// stream keeps them, so every frame names what it is drawn without, as an exact frame does
+		let missing = if !exact && stats.any_missing {
+			let mut missing = std::mem::take(&mut stream.missing);
+			missing.extend(stats.missing.iter().filter(|reason| !missing.contains(reason)).cloned().collect::<Vec<_>>());
+			missing
+		} else {
+			stats.missing.clone()
+		};
+		stream.missing = missing.clone();
+		if strict && !missing.is_empty() {
+			return Err(OpError::new("missing_assets", format!("assets unavailable: {}", missing.join("; "))));
 		}
 		let image = images.pop().ok_or_else(|| OpError::new("render_failed", "the renderer drew no image"))?;
 		let encode_started = Instant::now();
@@ -641,16 +984,25 @@ impl SceneServer {
 				reply["data"] = json!(base64_encode(&png));
 			}
 			None | Some(Value::Null) | Some(Value::Object(_)) => {
-				let path = match out.and_then(|out| out.get("file")) {
-					Some(Value::String(file)) => std::path::absolute(file).unwrap_or_else(|_| PathBuf::from(file)),
+				let (path, default) = match out.and_then(|out| out.get("file")) {
+					Some(Value::String(file)) => (std::path::absolute(file).unwrap_or_else(|_| PathBuf::from(file)), false),
 					Some(other) => return Err(bad(format!("out.file is a path, not {other}"))),
-					None => default_out,
+					None => (default_out, true),
 				};
 				if let Some(folder) = path.parent() {
 					std::fs::create_dir_all(folder).map_err(|error| OpError::new("io", format!("creating {}: {error}", folder.display())))?;
 				}
 				crate::output::write_png(&path, image.width, image.height, &image.rgba, true).map_err(|error| OpError::new("io", format!("{error:#}")))?;
 				reply["file"] = json!(path);
+				if default {
+					// the newest few kept: a program drawing frame after frame does not fill the disk
+					self.written.push_back((scene.to_string(), path));
+					while self.written.len() > KEPT_FRAMES {
+						if let Some((_, old)) = self.written.pop_front() {
+							let _ = std::fs::remove_file(old);
+						}
+					}
+				}
 			}
 			Some(other) => return Err(bad(format!("out is {{\"file\": ..}}, {{\"base64\": true}} or {{\"none\": true}}, not {other}"))),
 		}
@@ -662,7 +1014,7 @@ impl SceneServer {
 			"stepped": stepped,
 			"remade": remade,
 			"reused": parts.saturating_sub(stepped),
-			"missing": stats.missing,
+			"missing": missing,
 		});
 		warnings.dedup();
 		reply["warnings"] = json!(warnings);
@@ -736,6 +1088,15 @@ impl SceneServer {
 	}
 }
 
+impl Drop for SceneServer {
+	/// The renders written to the default place go with the process.
+	fn drop(&mut self) {
+		if !self.written.is_empty() {
+			let _ = std::fs::remove_dir_all(self.frames_dir());
+		}
+	}
+}
+
 impl crate::viewport::Commands for SceneServer {
 	fn handle(&mut self, request: &Value) -> Option<anyhow::Result<Value>> {
 		request.get("op")?;
@@ -748,14 +1109,7 @@ impl crate::viewport::Commands for SceneServer {
 	}
 
 	fn release_idle(&mut self) {
-		if let Some(renderer) = &self.renderer {
-			renderer.release_idle();
-		}
-		for state in self.scenes.values_mut() {
-			for stream in state.streams.values_mut() {
-				stream.clip = ClipKept::live();
-			}
-		}
+		self.release_kept();
 	}
 }
 
@@ -791,6 +1145,9 @@ fn set(state: &mut SceneState, request: &Value) -> OpResult {
 	let class = instance.class.to_string();
 	let refs = |text: &str| state.refs.resolve(&state.editor, text);
 	let (writes, attributes) = plan(&class, Some(instance), object(request, "props")?, object(request, "attributes")?, &refs).map_err(|error| error.on(name))?;
+	if writes.iter().any(|write| matches!(write, Write::Parent(_))) && is_service(&state.editor, referent) {
+		return Err(fixed(&state.editor, referent, name, "moved").property("Parent"));
+	}
 	let content = apply(&mut state.editor, referent, writes, attributes).map_err(|error| error.on(name))?;
 	state.warm |= content;
 	Ok(json!({}))
@@ -806,31 +1163,40 @@ fn get(state: &mut SceneState, request: &Value) -> OpResult {
 	let mut name_ref = |target: Ref| editor.document().dom.get_by_ref(target).map(|_| refs.name_of(editor, target));
 	let mut found = Map::new();
 	let mut defaulted = Vec::new();
-	let mut wanted: Vec<String> = match request.get("props") {
-		Some(Value::Array(names)) => names.iter().map(|name| name.as_str().map(str::to_string).ok_or_else(|| bad("props is a list of names"))).collect::<Result<_, _>>()?,
-		None | Some(Value::Null) => {
-			let mut all: Vec<String> = instance.properties.keys().map(|name| name.to_string()).collect();
-			all.sort();
-			let mut names = vec!["Name".to_string(), "ClassName".to_string(), "Parent".to_string()];
-			if props::is_a(instance, "BasePart") {
-				names.extend(["Position".to_string(), "Orientation".to_string()]);
-			}
-			names.extend(all);
-			names
+	let asked = wanted(request)?;
+	let every = asked.is_none();
+	let mut wanted: Vec<String> = asked.unwrap_or_else(|| {
+		let mut all: Vec<String> = instance.properties.keys().map(|name| name.to_string()).collect();
+		all.sort();
+		let mut names = vec!["Name".to_string(), "ClassName".to_string(), "Parent".to_string()];
+		if props::is_a(instance, "BasePart") {
+			names.extend(["Position".to_string(), "Orientation".to_string()]);
 		}
-		Some(other) => return Err(bad(format!("props is a list of names, not {other}"))),
-	};
+		names.extend(all);
+		names
+	});
 	wanted.dedup();
 	for property in &wanted {
 		if let Some(value) = value::derived(instance, property, &mut name_ref) {
 			found.insert(property.clone(), value);
 			continue;
 		}
-		let stored = value::stored_name(&class, property).map_err(|error| OpError::from(error).property(property).on(name))?;
-		let Some(stored) = stored else {
-			return Err(OpError::new("read_only", format!("{class}.{property} is not stored, so the scene has no value for it")).property(property).on(name));
+		let stored = match value::stored_name(&class, property) {
+			Ok(Some(stored)) => stored,
+			other => {
+				// every stored property: one the reflection database does not know (a newer file's) as it is stored
+				if every && let Some(value) = instance.properties.get(&rbx_dom_weak::ustr(property)) {
+					let value = editor.given(referent, rbx_dom_weak::ustr(property)).unwrap_or(value);
+					found.insert(property.clone(), value::to_json(value, &mut name_ref));
+					continue;
+				}
+				return Err(match other {
+					Err(error) => OpError::from(error).property(property).on(name),
+					Ok(_) => OpError::new("read_only", format!("{class}.{property} is not stored, so the scene has no value for it")).property(property).on(name),
+				});
+			}
 		};
-		let value = match instance.properties.get(&rbx_dom_weak::ustr(stored)) {
+		let value = match editor.given(referent, rbx_dom_weak::ustr(stored)).or_else(|| instance.properties.get(&rbx_dom_weak::ustr(stored))) {
 			Some(value) => value,
 			None => match value::default(&class, stored) {
 				Some(value) => {
@@ -851,8 +1217,8 @@ fn get(state: &mut SceneState, request: &Value) -> OpResult {
 fn destroy(state: &mut SceneState, request: &Value) -> OpResult {
 	let name = string(request, "ref")?;
 	let referent = state.resolve(name)?;
-	if referent == state.editor.document().dom.root_ref() {
-		return Err(bad("game cannot be destroyed").on(name));
+	if is_service(&state.editor, referent) {
+		return Err(fixed(&state.editor, referent, name, "destroyed"));
 	}
 	let gone = state.editor.destroy(referent).map_err(|error| bad(format!("{error:#}")).on(name))?;
 	let destroyed: Vec<String> = gone.into_iter().filter_map(|referent| state.refs.retire(referent)).collect();
@@ -1181,6 +1547,129 @@ mod tests {
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 
+	/// A key an op does not read is refused with the nearest as its hint, not ignored; so is an op no one has.
+	#[test]
+	fn unknown_keys_are_refused_with_the_nearest() {
+		let (mut server, dir) = server("keys");
+		red_and_blue(&mut server, "place");
+		let reply = ask(&mut server, json!({"op": "create", "class": "Part", "ref": "p", "parnet": "ball"}));
+		assert_eq!((reply["error"]["code"].as_str(), reply["error"]["hint"].as_str()), (Some("bad_request"), Some("parent")), "{reply}");
+		assert_eq!(code(&mut server, json!({"op": "get", "ref": "p"})), "unknown_ref");
+		let reply = ask(&mut server, json!({"op": "rendr", "view": {}}));
+		assert_eq!((reply["error"]["code"].as_str(), reply["error"]["hint"].as_str()), (Some("unknown_op"), Some("render")), "{reply}");
+		// inside a batch too, atomic or not
+		let reply = ask(&mut server, json!({"op": "batch", "atomic": true, "ops": [{"op": "set", "ref": "red", "props": {"Transparency": 1}}, {"op": "set", "ref": "red", "prop": {}}]}));
+		assert_eq!((reply["error"]["code"].as_str(), reply["error"]["index"].as_u64(), reply["error"]["hint"].as_str()), (Some("bad_request"), Some(1), Some("props")), "{reply}");
+		assert_eq!(ok(&mut server, json!({"op": "get", "ref": "red", "props": ["Transparency"]}))["props"]["Transparency"], json!({"Float32": 0.0}));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// The root and the services stay where they are.
+	#[test]
+	fn services_are_not_destroyed_or_moved() {
+		let (mut server, dir) = server("services");
+		red_and_blue(&mut server, "place");
+		ok(&mut server, json!({"op": "create", "class": "Model", "ref": "m"}));
+		for reference in ["Workspace", "Lighting", "MaterialService", "game"] {
+			assert_eq!(code(&mut server, json!({"op": "destroy", "ref": reference})), "read_only", "{reference}");
+			assert_eq!(code(&mut server, json!({"op": "set", "ref": reference, "props": {"Parent": "m"}})), "read_only", "{reference}");
+			assert_eq!(code(&mut server, json!({"op": "set", "ref": reference, "props": {"Parent": null}})), "read_only", "{reference}");
+		}
+		assert_eq!(code(&mut server, json!({"op": "batch", "atomic": true, "ops": [{"op": "destroy", "ref": "Lighting"}]})), "read_only");
+		assert_eq!(ok(&mut server, json!({"op": "find", "path": "Lighting"}))["refs"], json!(["Lighting"]));
+		// the Camera is no service
+		ok(&mut server, json!({"op": "set", "ref": "Camera", "props": {"Parent": "m"}}));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// An atomic batch applies nothing when a later op would fail on what an earlier one does: a cycle made through
+	/// Parent, a ref taken by an earlier clone, an instance an earlier op destroys, an op it cannot undo.
+	#[test]
+	fn an_atomic_batch_checks_each_op_against_the_ones_before_it() {
+		let (mut server, dir) = server("atomic");
+		red_and_blue(&mut server, "place");
+		ok(&mut server, json!({"op": "create", "class": "Model", "ref": "m"}));
+		ok(&mut server, json!({"op": "set", "ref": "red", "props": {"Parent": "m"}}));
+		let save = dir.join("never.rbxl");
+		let cases = [
+			("cycle", json!([{"op": "set", "ref": "m", "props": {"Parent": "red"}}])),
+			("cycle", json!([{"op": "create", "class": "Model", "ref": "a"}, {"op": "create", "class": "Model", "ref": "b", "parent": "a"}, {"op": "set", "ref": "a", "props": {"Parent": "b"}}])),
+			("ref_taken", json!([{"op": "clone", "ref": "ball", "as": "c"}, {"op": "clone", "ref": "red", "as": "c"}])),
+			("ref_taken", json!([{"op": "clone", "ref": "ball", "as": "red"}])),
+			("unknown_ref", json!([{"op": "destroy", "ref": "ball"}, {"op": "set", "ref": "ball", "props": {"Transparency": 1}}])),
+			("unknown_ref", json!([{"op": "destroy", "ref": "m"}, {"op": "get", "ref": "red"}])),
+			("unknown_ref", json!([{"op": "create", "class": "Folder", "ref": "f"}, {"op": "create", "class": "Part", "ref": "p", "parent": "f"}, {"op": "destroy", "ref": "f"}, {"op": "set", "ref": "p", "props": {"Transparency": 1}}])),
+			("unknown_ref", json!([{"op": "destroy", "ref": "ball"}, {"op": "create", "class": "Part", "props": {"Parent": "ball"}}])),
+			("bad_request", json!([{"op": "set", "ref": "ball", "props": {"Parent": null}}, {"op": "clone", "ref": "ball"}])),
+			("unknown_property", json!([{"op": "create", "class": "Folder", "ref": "f"}, {"op": "get", "ref": "f", "props": ["Size"]}])),
+			("bad_request", json!([{"op": "create", "class": "Folder", "ref": "f"}, {"op": "save", "path": save}])),
+			("bad_request", json!([{"op": "create", "class": "Folder", "ref": "f"}, {"op": "new", "scene": "x"}])),
+			("bad_request", json!([{"op": "create", "class": "Folder", "ref": "f"}, {"op": "render", "view": {"width": 8, "height": 8}}])),
+			("bad_request", json!([{"op": "create", "class": "Folder", "ref": "f"}, {"op": "load", "path": save}])),
+			("bad_request", json!([{"op": "create", "class": "Folder", "ref": "f"}, {"op": "batch", "ops": []}])),
+		];
+		for (expected, ops) in cases {
+			let last = ops.as_array().unwrap().len() - 1;
+			let before = ok(&mut server, json!({"op": "stats"}))["generation"].clone();
+			let mut all = vec![json!({"op": "set", "ref": "ball", "props": {"Transparency": 0.5}})];
+			all.extend(ops.as_array().unwrap().iter().cloned());
+			let reply = ask(&mut server, json!({"op": "batch", "atomic": true, "ops": all}));
+			assert_eq!((reply["error"]["code"].as_str(), reply["error"]["index"].as_u64()), (Some(expected), Some(last as u64 + 1)), "{ops} -> {reply}");
+			assert_eq!(ok(&mut server, json!({"op": "stats"}))["generation"], before, "{ops}: applied in part");
+		}
+		assert!(!save.exists());
+		assert_eq!(ok(&mut server, json!({"op": "get", "ref": "ball", "props": ["Transparency"]}))["props"]["Transparency"], json!({"Float32": 0.0}));
+		// what the checks follow, done for real
+		let reply = ok(&mut server, json!({"op": "batch", "atomic": true, "ops": [
+			{"op": "create", "class": "Model", "ref": "a"},
+			{"op": "create", "class": "Model", "ref": "b", "parent": "a"},
+			{"op": "set", "ref": "b", "props": {"Parent": "Workspace"}},
+			{"op": "set", "ref": "a", "props": {"Parent": "b"}},
+			{"op": "clone", "ref": "b", "as": "b2"},
+			{"op": "set", "ref": "ball", "props": {"Parent": null}},
+			{"op": "set", "ref": "ball", "props": {"Parent": "b2"}},
+			{"op": "destroy", "ref": "red"},
+			{"op": "get", "ref": "b2", "props": ["Name"]},
+			{"op": "find", "under": "b2", "recursive": true},
+		]}));
+		assert_eq!(reply["results"][8]["props"]["Name"], json!({"String": "Model"}), "{reply}");
+		assert_eq!(code(&mut server, json!({"op": "get", "ref": "red"})), "unknown_ref");
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// With no names, `get` reads every stored property: one the reflection database does not know as it is stored.
+	#[test]
+	fn get_of_every_property_reads_ones_the_database_does_not_know() {
+		let (mut server, dir) = server("raw");
+		red_and_blue(&mut server, "place");
+		let state = server.scenes.get_mut("main").unwrap();
+		let red = state.resolve("red").unwrap();
+		state.editor.set(red, rbx_dom_weak::ustr("NotYetKnown"), Variant::Float32(2.5)).unwrap();
+		let reply = ok(&mut server, json!({"op": "get", "ref": "red"}));
+		assert_eq!(reply["props"]["NotYetKnown"], json!({"Float32": 2.5}), "{reply}");
+		assert_eq!(reply["props"]["Name"], json!({"String": "Red"}));
+		// named, it is still an unknown property
+		assert_eq!(code(&mut server, json!({"op": "get", "ref": "red", "props": ["NotYetKnown"]})), "unknown_property");
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// After a panic the scene's walk is made anew: what it kept may be half made.
+	#[test]
+	fn a_panic_makes_the_walk_anew() {
+		let (mut server, dir) = server("panic");
+		red_and_blue(&mut server, "place");
+		server.scenes.get_mut("main").unwrap().editor.frame();
+		assert_eq!(code(&mut server, json!({"op": "panic for a test"})), "internal");
+		let editor = &mut server.scenes.get_mut("main").unwrap().editor;
+		editor.frame();
+		assert!(editor.remade);
+		ok(&mut server, json!({"op": "set", "ref": "ball", "props": {"Position": [0, 5, 0]}}));
+		let editor = &mut server.scenes.get_mut("main").unwrap().editor;
+		editor.frame();
+		assert!(!editor.remade, "then kept again");
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
 	#[test]
 	fn refs_are_given_destroyed_and_never_reused() {
 		let (mut server, dir) = server("refs");
@@ -1318,6 +1807,11 @@ mod tests {
 		ok(&mut server, json!({"op": "set", "ref": "Camera", "props": {"CFrame": components(&spec), "FieldOfView": 70}}));
 		assert_eq!(code(&mut server, json!({"op": "pick", "points": [[1, 1]]})), "bad_request");
 		ok(&mut server, json!({"op": "render", "view": {"width": width, "height": height, "ids": true}, "out": {"none": true}}));
+		// a quiet worker lets go of the last frame's ids and depth: a pick draws them again
+		assert!(server.scenes["main"].streams["main"].last.as_ref().unwrap().ids.is_some());
+		crate::viewport::Commands::release_idle(&mut server);
+		let last = server.scenes["main"].streams["main"].last.as_ref().unwrap();
+		assert!(last.ids.is_none() && last.depth.is_none());
 		let camera = spec.place(None, width, height);
 		let pixel_of = |point: glam::Vec3| {
 			let clip = camera.view_projection(width as f32 / height as f32) * point.extend(1.0);
@@ -1345,6 +1839,73 @@ mod tests {
 		assert_eq!(ok(&mut server, json!({"op": "pick", "points": [[x, y]]}))["hits"][0]["ref"], json!("ball"));
 		ok(&mut server, json!({"op": "destroy", "ref": "ball"}));
 		assert_ne!(ok(&mut server, json!({"op": "pick", "points": [[x, y]]}))["hits"][0]["ref"], json!("ball"));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Renders with no file named go to `<state dir>/scene/<pid>`: the newest few are kept, a scene's go when it is
+	/// closed, and the folder when the server goes.
+	#[test]
+	fn default_renders_keep_the_newest_and_go_with_the_server() {
+		let (mut server, dir) = drawing("frames");
+		red_and_blue(&mut server, "place");
+		let folder = server.frames_dir();
+		let render = json!({"op": "render", "view": {"width": 16, "height": 12}, "camera": serde_json::to_value(look()).unwrap()});
+		let mut files = Vec::new();
+		for _ in 0..KEPT_FRAMES + 3 {
+			files.push(PathBuf::from(ok(&mut server, render.clone())["file"].as_str().unwrap()));
+		}
+		assert!(files.iter().all(|file| file.starts_with(&folder)));
+		let kept: Vec<bool> = files.iter().map(|file| file.exists()).collect();
+		assert_eq!(kept.iter().filter(|&&kept| kept).count(), KEPT_FRAMES);
+		assert!(kept[3..].iter().all(|&kept| kept), "the newest are kept: {kept:?}");
+		ok(&mut server, json!({"op": "new", "scene": "other", "kind": "model"}));
+		ok(&mut server, json!({"op": "create", "scene": "other", "class": "Part"}));
+		let other = PathBuf::from(ok(&mut server, json!({"op": "render", "scene": "other", "view": {"width": 16, "height": 12}}))["file"].as_str().unwrap());
+		ok(&mut server, json!({"op": "close"}));
+		assert!(files.iter().all(|file| !file.exists()) && other.exists(), "closing a scene takes its renders");
+		drop(server);
+		assert!(!folder.exists());
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A render with no usable camera says so, and is drawn from the default orbit.
+	#[test]
+	fn a_render_without_a_usable_camera_warns() {
+		let (mut server, dir) = drawing("no-camera");
+		let warned = |reply: &Value| reply["warnings"].as_array().unwrap().iter().any(|warning| warning.as_str().unwrap().starts_with("no usable camera"));
+		for kind in ["model", "place"] {
+			red_and_blue(&mut server, kind);
+			let reply = ok(&mut server, json!({"op": "render", "view": {"width": 16, "height": 12}, "out": {"none": true}}));
+			assert!(warned(&reply), "{kind}: {reply}");
+		}
+		ok(&mut server, json!({"op": "set", "ref": "Camera", "props": {"CFrame": components(&look())}}));
+		assert!(!warned(&ok(&mut server, json!({"op": "render", "view": {"width": 16, "height": 12}, "out": {"none": true}}))));
+		ok(&mut server, json!({"op": "destroy", "ref": "Camera"}));
+		let reply = ok(&mut server, json!({"op": "render", "view": {"width": 16, "height": 12}, "out": {"none": true}}));
+		assert!(warned(&reply), "{reply}");
+		assert!(!warned(&ok(&mut server, json!({"op": "render", "view": {"width": 16, "height": 12}, "camera": serde_json::to_value(look()).unwrap(), "out": {"none": true}}))));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A kept frame names the assets it is drawn without, as an exact frame does, frame after frame.
+	#[test]
+	fn kept_frames_name_their_missing_assets_as_exact_ones_do() {
+		let (mut server, dir) = drawing("missing");
+		red_and_blue(&mut server, "place");
+		ok(&mut server, json!({"op": "create", "class": "Decal", "parent": "red", "props": {"Texture": "rbxassetid://1"}}));
+		ok(&mut server, json!({"op": "create", "class": "MeshPart", "props": {"MeshId": "rbxassetid://2", "TextureID": "rbxassetid://3", "Position": [0, 3, 0]}}));
+		ok(&mut server, json!({"op": "create", "class": "SpecialMesh", "parent": "ball", "props": {"MeshType": "FileMesh", "MeshId": "rbxassetid://4"}}));
+		let render = |exact: bool, stream: &str| json!({"op": "render", "view": {"width": 32, "height": 24}, "camera": serde_json::to_value(look()).unwrap(), "exact": exact, "stream": stream, "out": {"none": true}});
+		for frame in 0..4 {
+			// a few edits between frames: the kept frame reuses what it prepared before
+			ok(&mut server, json!({"op": "set", "ref": "ball", "props": {"Position": [3, 1 + frame, 0]}}));
+			ok(&mut server, json!({"op": "set", "ref": "red", "props": {"Transparency": 0.1 * frame as f64}}));
+			let exact = ok(&mut server, render(true, "exact"))["stats"]["missing"].clone();
+			assert!(!exact.as_array().unwrap().is_empty(), "offline, the decal's texture and the meshes are missing");
+			let kept = ok(&mut server, render(false, "kept"))["stats"]["missing"].clone();
+			assert_eq!(kept, exact, "kept frame {frame}");
+		}
+		assert_eq!(code(&mut server, json!({"op": "render", "view": {"width": 32, "height": 24}, "camera": serde_json::to_value(look()).unwrap(), "stream": "kept", "strict": true, "out": {"none": true}})), "missing_assets");
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

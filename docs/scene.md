@@ -50,13 +50,20 @@ round trip. A property the client set or was told reads from its own copy. Any o
 Python, attribute access does this; in Node it is `await inst.get("Name")`, and a synchronous read of an unknown property
 throws an error that names it.
 
+A write holding NaN or an infinity fails at once with `bad_value`, since JSON has no form for them. A reply without an id,
+or with an id no request has, fails the oldest call still waiting, so no call waits for a reply that will not come. A call
+can also give up after a `timeout` (`Scene.open(timeout=...)` in seconds in Python, `Scene.open({ timeout })` in
+milliseconds in Node) with code `timeout`.
+
 Each client finds r-object through `$R_OBJECT_BIN`, then the checkout's `target/release/r-object`, then `r-object` on the PATH. See
 `clients/python/README.md` and `clients/node/README.md`.
 
 ## Wire protocol
 
 There is one JSON object per line each way. Every request may carry an `"id"`, and its reply carries the same id.
-Replies come in request order.
+Replies come in request order. A line that is not JSON has no id to answer under: its reply is
+`{"id": null, "ok": false, "error": {"code": "bad_request", ..}}`. A key an op does not read (`"parnet"`) is refused with
+`bad_request`, and the nearest key it reads is the `hint`.
 
 ```json
 {"id": 7, "op": "set", "ref": "ball", "props": {"Position": [3, 1, 0]}}
@@ -66,8 +73,11 @@ Replies come in request order.
 ```
 
 The process is the [viewport worker](viewport-worker.md) with a scene server in front: a line with an `"op"` key goes to
-the scene server, and any other line goes to the worker's own handlers. After 30 seconds without requests, the GPU
-renderer and the frame caches are released. The scene itself is kept, and the next render opens the renderer again.
+the scene server, and any other line goes to the worker's own handlers. After 30 seconds without requests, r-object lets go of
+what it keeps for the next frames: the renderer's leftovers (prepared parts, unused materials, shadow maps, staging
+buffers), each stream's kept GPU state and the last frame's ids and depth, and downloads held in memory. The GPU device,
+loaded textures and the scenes stay. The next frame of a stream starts its kept state again, and the next `pick` draws
+its ids again.
 
 An error reply has `code` and `message`, plus whichever of these apply:
 
@@ -78,21 +88,21 @@ An error reply has `code` and `message`, plus whichever of these apply:
 
 | Code | When |
 | --- | --- |
-| `bad_request` | Malformed JSON, a missing or mistyped field, or a nested batch |
-| `unknown_op` | No such op |
+| `bad_request` | A line that is not JSON (the reply's `id` is `null`), a missing, mistyped or unknown field (`hint`: the nearest key), a nested batch, or an op an atomic batch cannot hold |
+| `unknown_op` | No such op (`hint`: the nearest op) |
 | `unknown_scene` | No scene of that name |
 | `unknown_ref` | No instance under that ref, or it was destroyed |
 | `ref_taken` | `create`/`clone` named a ref already in use, or a reserved name |
 | `unknown_class` | The class is not in r-object's reflection database |
 | `unknown_property` | The class has no such property |
 | `bad_value` | The value does not convert to the property's type |
-| `read_only` | The property is computed or not saved (`Mass`, `ClassName`) |
+| `read_only` | The property is computed or not saved (`Mass`, `ClassName`), or a `destroy` or `Parent` of the root or a service (Workspace, Lighting, MaterialService, ..) |
 | `cycle` | A parent would be its own descendant |
 | `io` | A file could not be read or written |
 | `load_failed` | The bytes are not a model or place file |
 | `render_failed` | The GPU could not draw |
 | `missing_assets` | A `strict` render had an asset it could not get |
-| `internal` | A bug in r-object; the scene is unchanged as far as possible |
+| `internal` | A bug in r-object; the scene is unchanged as far as possible, and every scene's next frame is walked and drawn anew |
 
 ## Scenes and refs
 
@@ -126,12 +136,17 @@ stored the way a saved file stores it: Color as Color3uint8, MaterialService's `
 | Bool, numbers, String | `{"Float32": 0.5}` | `0.5`, `true`, `"text"` |
 | Sequences | `{"NumberSequence": ..}` | as playback JSON writes them ([playback.md](playback.md)) |
 
+Relative local content (`file://textures/brick.png`, or a bare file name in the working directory) is drawn from the
+working directory of the `r-object scene` process, as `r-object render` draws a file's, including the content of loaded files. A
+save writes such a value as it was given, and `get` returns it so, so no local path ends up in a saved file.
+
 Some names are **derived**: they are not stored but converted on the way in and out, as Roblox does.
 
 - On BaseParts, `Position`, `Orientation` (degrees, Y-X-Z order) and `Rotation` (degrees, X-Y-Z order) read and write
   the CFrame.
 - `BrickColor` sets `Color`.
-- `Parent` moves the instance; `null` takes it out of the world without destroying it.
+- `Parent` moves the instance; `null` takes it out of the world without destroying it. It stays until it is put back
+  or destroyed. The root and the services cannot be moved.
 - `Name` renames it.
 
 ## Ops
@@ -142,8 +157,8 @@ Some names are **derived**: they are not stored but converted on the way in and 
 | `new` | `kind`: `place` (Workspace, Camera, Lighting, MaterialService) or `model` (an empty root); `lighting`: `default` or `none`; `materials`: `2022` or `legacy` | `game`, `workspace` |
 | `create` | `class`, `parent` (default the Workspace, or the root of a model), `ref`, `props`, `attributes` | `ref` |
 | `set` | `ref`, `props`, `attributes` (`null` removes) | |
-| `get` | `ref`, `props` (default: every stored one) | `props` (tagged), `defaulted` (those not set, read from class defaults) |
-| `destroy` | `ref` | `destroyed`: the refs gone, descendants included |
+| `get` | `ref`, `props` (default: every stored one, and one r-object's reflection database does not know as it is stored) | `props` (tagged), `defaulted` (those not set, read from class defaults) |
+| `destroy` | `ref` (not the root or a service) | `destroyed`: the refs gone, descendants included |
 | `clone` | `ref`, `as` (the copy's ref), `parent` | `ref`, `map` (original ref to copy ref) |
 | `find` | `path` (`"Workspace.Model.Part"`), or `under` + `name` / `class` (IsA) + `recursive` | `refs` |
 | `tree` | `ref` (default `game`), `depth` | `nodes`: `{ref, class, name, children \| childCount}` |
@@ -154,21 +169,31 @@ Some names are **derived**: they are not stored but converted on the way in and 
 | `render` | `view`, `camera`, `stream`, `exact`, `strict`, `out` | `file` or `data`, `width`, `height`, `camera`, `generation`, `stats`, `warnings` |
 | `pick` | `points` `[[x, y], ..]`, `stream` | `hits`: `{ref, name, class, path, position, distance}` or `null` (sky) |
 | `stats` | | `instances`, `parts`, `generation`, `streams`, `frames`, `renderer` (memory) |
-| `release` | | Frees the GPU renderer and frame caches now |
-| `close` | | Drops the scene |
+| `release` | | Lets go now of what a quiet process lets go of (see "Wire protocol") |
+| `close` | | Drops the scene, and its renders in the default place |
 
 ### batch
 
-A batch runs its ops in order and stops at the first error. Earlier ops stay applied, and the error carries their
-`index`. With `"atomic": true`, the batch is checked first (refs, classes, names and values, including refs created
-earlier in the same batch) and applies nothing if any op fails. Batches cannot nest.
+A batch runs its ops in order and stops at the first error. Earlier ops stay applied, and the error carries the failing
+op's `index`. Batches cannot nest.
+
+With `"atomic": true`, every op is checked before any is applied, against the scene as the ops before it would leave it:
+its keys, refs, classes, names and values, refs created earlier in the batch, refs destroyed earlier in the batch (an
+error), parents (no cycle, no service moved, a clone's parent in the world) and refs taken by an earlier create or clone.
+If any op would fail, nothing is applied. An atomic batch holds only `create`, `set`, `get`, `destroy`, `clone`, `find`,
+`tree`, `describe` and `stats`. Ops whose effects cannot be checked or undone (`load`, `save`, `render`, `pick`, `new`,
+`close`, `release`, `hello`) are refused with `bad_request`.
 
 ### render
 
 - `view`: the same fields as a [render job's view](service.md), such as `width` and `height` (required), `msaa` (4),
   `bloom`, `background` and `ids`.
 - `camera`:
-  - omitted: the Workspace's CurrentCamera (its CFrame and FieldOfView), as Studio would show it.
+  - omitted: the Workspace's CurrentCamera (its CFrame and FieldOfView), as Studio would show it. A FieldOfView is
+    kept in Roblox's 1–120°, as `r-object render`'s playback writes it; a `CameraSpec`'s `fov` is
+    drawn as given. Without a usable one
+    (a model scene, a CurrentCamera that is nil or destroyed, or one whose CFrame is not set), the frame is drawn from
+    the default orbit, which frames the scene's bounds, and the reply's `warnings` say so.
   - `{"instance": ref}`: another Camera.
   - `"stream"`: the stream's last camera.
   - Any `CameraSpec` (`{"mode": "lookAt", "eye", "target", "fov"}`, `{"mode": "cFrame", "components": [12]}` or
@@ -177,13 +202,16 @@ earlier in the same batch) and applies nothing if any op fails. Batches cannot n
   - `{"file": path}`
   - `{"base64": true}`: the PNG in `data`.
   - `{"none": true}`: timings and picking only.
-  - Default: `<state dir>/scene/<pid>/frame-<n>.png`.
+  - Default: `<state dir>/scene/<pid>/frame-<n>.png`. Only the newest 8 are kept. A scene's are deleted when it is
+    closed, and the folder when the process ends.
 - `stream` (default `main`): an independent run of frames, each with its own last camera and kept GPU state, such as a
   main view and a thumbnail.
 - `exact`: draw the scene from scratch, as `r-object render` does. By default the frame is **kept**: the scene is re-walked
   only where it changed (`stats.stepped` parts of `stats.parts`), and GPU buffers are reused. Kept frames are tested to
   match exact frames pixel for pixel.
 - `strict`: fail with `missing_assets` instead of drawing without them.
+- `stats.missing`: the assets the frame is drawn without. A kept frame names the same ones as an exact frame of the
+  scene would, frame after frame.
 - `stats.ms` splits the time into walk (scene to draw list), warm (asset loads), gpu, encode and total.
 
 ### pick
@@ -206,13 +234,18 @@ world point on the surface under the pixel, and `distance` is its distance from 
   - A single edit steps one slot.
   - Every format round trips to an equal document.
   - Load, cycles and lighting changes.
+  - An instance out of the world outlasts the destroyed ones; relative content is saved as given.
 - `scene_server`:
-  - Every error code and the reply shapes.
-  - Atomic and plain batches; refs never reused; save and load.
+  - Every error code and the reply shapes; unknown keys and ops named with a hint; services kept.
+  - Atomic and plain batches, an atomic batch checked against what its earlier ops do; refs never reused; save and
+    load; `get` of properties the database does not know; a panic making the walk anew.
   - **Pixel identity**: an API-built place and model, drawn exactly and kept, before and after a move, equal pixel for
     pixel what `job::run` (the `r-object render` path) draws from the saved `.rbxl` / `.rbxm`.
-  - Pick finds the ball's surface and never a stale hit.
+  - Pick finds the ball's surface and never a stale hit, also after a quiet process let go of the last ids.
+  - Default renders keep the newest and go with the scene and the process; a render without a usable camera warns;
+    kept frames name their missing assets as exact frames do.
 - `crates/r-object/tests/scene_protocol.rs`: the binary over stdin, with the same scene saved and drawn by
-  `r-object render --no-service`. The two PNGs are compared byte for byte, and lines without `"op"` still reach the worker.
+  `r-object render --no-service`. The two PNGs are compared byte for byte, lines without `"op"` still reach the worker, and a
+  line that is not JSON gets the scene protocol's reply.
 - Clients: `python -I clients/python/test_r_object_scene.py` and `node --test clients/node/test.mjs` (the wire form against
   a fake r-object, then a real scene if an r-object binary is found).
