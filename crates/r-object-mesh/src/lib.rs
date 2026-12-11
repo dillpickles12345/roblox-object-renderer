@@ -7,6 +7,8 @@
 //! - `SLIM` / `SLMD` cache files (Roblox's cloud-generated LOD representations of streamed-out
 //!   models), which embed FileMeshes; see [`decode_slim`].
 //!
+//! [`encode_v2`] writes a [`Mesh`] back as a `version 2.00` FileMesh.
+//!
 //! Everything decodes into one [`Mesh`]: positions, normals, UVs, tangents and vertex colours, the
 //! triangle list of every LOD, and skinning data when present. Decoding is pure (no I/O) and never
 //! panics on malformed input; it returns a [`MeshError`].
@@ -43,9 +45,11 @@ mod slim;
 mod solid;
 mod union;
 pub mod validate;
+mod writer;
 
 pub use chunked::Chunk;
 pub use slim::{Slim, SlimMaterial, SlimPart, decode_slim};
+pub use writer::encode_v2;
 
 /// Lists the chunks of a chunked (`version 6.00` / `version 7.00`) FileMesh, for diagnostics.
 pub fn file_chunks(bytes: &[u8]) -> Result<Vec<Chunk<'_>>, MeshError> {
