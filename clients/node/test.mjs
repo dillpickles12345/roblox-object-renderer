@@ -5,10 +5,11 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import http from "node:http";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CFrame, Color3, Enum, EnumItem, Instance, RObjectError, Scene, TweenInfo, Vector3, findRObject, lookAt } from "./r-object-scene.mjs";
+import { CFrame, Color3, Enum, EnumItem, Instance, OrbitControls, RObjectError, Scene, TweenInfo, Vector3, findRObject, lookAt } from "./r-object-scene.mjs";
 
 /** A reply line sent as it is (no id added). */
 class Raw {
@@ -270,6 +271,175 @@ test("CFrame helpers follow Roblox's conventions", () => {
 	assert.deepEqual(JSON.parse(JSON.stringify(CFrame.new(1, 2, 3))), { CFrame: { position: [1, 2, 3], orientation: [[1, 0, 0], [0, 1, 0], [0, 0, 1]] } });
 });
 
+function near(got, want, places = 6) {
+	const values = got instanceof Vector3 ? got.toArray() : got;
+	values.forEach((value, index) => assert.ok(Math.abs(value - want[index]) < 10 ** -places, `${values} != ${want}`));
+}
+
+test("orbit controls turn, limit, zoom, pan and glide as three.js's do", () => {
+	let controls = new OrbitControls({ eye: [0, 0, 10], target: [0, 0, 0] });
+	// a quarter turn as a drag to the right: the eye goes from +Z to -X
+	assert.equal(controls.rotate(Math.PI / 2, 0), true);
+	near(controls.eye, [-10, 0, 0]);
+	controls = new OrbitControls({ eye: [0, 1, 10], target: [0, 1, 0] });
+	controls.rotate(0, Math.PI / 4); // a drag down raises the eye
+	near(controls.eye, [0, 1 + 10 / Math.SQRT2, 10 / Math.SQRT2]);
+	controls = new OrbitControls({ eye: [3, 4, 5], height: 480 });
+	controls.drag(480, 0); // the viewport's height is a full turn
+	near(controls.eye, [3, 4, 5]);
+	controls = new OrbitControls({ eye: [0, 0, 10], maxPolarAngle: Math.PI / 2, minDistance: 2, maxDistance: 20 });
+	controls.rotate(0, -Math.PI);
+	assert.ok(Math.abs(controls.polar - Math.PI / 2) < 1e-9);
+	controls.zoom(100);
+	assert.ok(Math.abs(controls.distance - 2) < 1e-9);
+	controls.zoom(0.01);
+	assert.ok(Math.abs(controls.distance - 20) < 1e-9);
+	controls = new OrbitControls({ eye: [0, 0, 10], minAzimuthAngle: -Math.PI / 4, maxAzimuthAngle: Math.PI / 4 });
+	controls.rotate(Math.PI, 0);
+	assert.ok(Math.abs(controls.azimuth + Math.PI / 4) < 1e-9);
+	// fov 90 at distance 5: 10 studs over 100 pixels; a drag right slides the view left, down moves the target up
+	controls = new OrbitControls({ eye: [0, 0, 10], fov: 90, height: 100 });
+	controls.zoom(2);
+	near(controls.eye, [0, 0, 5]);
+	controls.pan(10, 10);
+	near(controls.target, [-1, 1, 0]);
+	near(controls.eye, [-1, 1, 5]);
+	assert.deepEqual(controls.camera(), { mode: "lookAt", eye: controls.eye.toArray(), target: controls.target.toArray(), fov: 90 });
+	// damped: gathered, then glided to the same place
+	controls = new OrbitControls({ eye: [0, 0, 10], enableDamping: true, dampingFactor: 0.25 });
+	assert.equal(controls.rotate(Math.PI / 2, 0), false);
+	let steps = 0;
+	while (controls.moving) {
+		controls.update();
+		assert.ok(++steps < 500);
+	}
+	near(controls.eye, [-10, 0, 0], 4);
+	const frame = CFrame.lookAt(Vector3.new(8, 6, 10), Vector3.new(0, 1, 0));
+	controls = OrbitControls.fromCFrame(frame.GetComponents(), 50, Vector3.new(8, 5, 10).Magnitude);
+	near(controls.target, [0, 1, 0]);
+	near(OrbitControls.fromCFrame(CFrame.lookAt(Vector3.new(0, 10, 10), Vector3.new(0, 0, 0)).GetComponents()).target, [0, 0, 0]);
+});
+
+/** A GET (or a POST of `body` as JSON) to a viewer: { status, body (a Buffer) }; `host` replaces the Host header. */
+function request(url, body, host) {
+	return new Promise((resolve, reject) => {
+		const data = body === undefined ? null : JSON.stringify(body);
+		const call = http.request(url, { method: data ? "POST" : "GET", headers: { "Content-Type": "application/json", ...(host ? { Host: host } : {}) } }, (reply) => {
+			const chunks = [];
+			reply.on("data", (chunk) => chunks.push(chunk));
+			reply.on("end", () => resolve({ status: reply.statusCode, body: Buffer.concat(chunks) }));
+		});
+		call.on("error", reject);
+		call.end(data ?? undefined);
+	});
+}
+
+/** The first `data:` event of a viewer's /events. */
+function firstEvent(url) {
+	return new Promise((resolve, reject) => {
+		const call = http.get(url + "events", (reply) => {
+			let text = "";
+			reply.on("data", (chunk) => {
+				text += chunk;
+				const end = text.indexOf("\n\n");
+				if (end >= 0 && text.startsWith("data: ")) {
+					call.destroy();
+					resolve(JSON.parse(text.slice(6, end)));
+				}
+			});
+		});
+		call.on("error", (error) => error.code !== "ECONNRESET" && reject(error));
+	});
+}
+
+test("a live viewer draws on input and on changes, picks, and serves its page", async () => {
+	const renders = [];
+	let failBatch = false;
+	const fake = fakeRObject((request) => {
+		if (request.op === "render") {
+			renders.push(request);
+			const [eye, target] = request.camera ? [request.camera.eye, request.camera.target] : [[0, 5, 10], [0, 0, 0]];
+			return { data: Buffer.from(JSON.stringify(request.camera ?? null)).toString("base64"), format: "png", width: request.view.width, height: request.view.height, camera: { mode: "cFrame", components: CFrame.lookAt(new Vector3(...eye), new Vector3(...target)).GetComponents(), fov: 70 }, stats: { ms: { total: 1.5 } } };
+		}
+		if (request.op === "pick") return { hits: [{ ref: "i1", name: "Ball", class: "Part", path: "Workspace.Ball", position: [0, 0, 0], distance: Math.sqrt(125) }] };
+		if (request.op === "batch" && failBatch) return new RObjectError("unknown_property", 'Part has no property "Colour"', { hint: "Color", index: 0 });
+		return {};
+	});
+	const game = await Scene.open({ transport: fake });
+	const viewer = await game.view({ open: false, width: 64, height: 48 });
+	try {
+		const first = await viewer.waitFrame(0);
+		// aimed: a frame without a camera (the CurrentCamera's view), a pick at its centre for the target's distance
+		assert.equal(renders[0].camera, undefined);
+		assert.deepEqual(renders[0].out, { none: true });
+		near(viewer.controls.eye, [0, 5, 10], 4);
+		near(viewer.controls.target, [0, 0, 0], 4);
+		assert.deepEqual([first.width, first.height, first.r_object_ms], [64, 48, 1.5]);
+		// a drag of a quarter of the height and a zoom
+		let reply = await request(viewer.url + "input", { events: [{ type: "rotate", dx: 12, dy: 0 }, { type: "zoom", factor: 2 }] });
+		assert.equal(reply.status, 200);
+		const turned = await viewer.waitFrame(first.gen);
+		assert.notDeepEqual(turned.camera.eye, first.camera.eye);
+		assert.ok(Math.abs(viewer.controls.distance - Math.sqrt(125) / 2) < 1e-4);
+		assert.deepEqual(JSON.parse(reply.body).camera, turned.camera);
+		assert.deepEqual(JSON.parse(viewer.png()), turned.camera);
+		// a change in the scene: a frame, its writes sent first
+		const ball = Instance.new("Part", game.Workspace, { Name: "Ball" });
+		ball.Position = Vector3.new(1, 2, 3);
+		const changed = await viewer.waitFrame(turned.gen);
+		assert.ok(changed);
+		assert.deepEqual(fake.ops().slice(-2), ["batch", "render"]);
+		assert.deepEqual(fake.sent.at(-2).ops.at(-1).props, { Position: { Vector3: [1, 2, 3] } });
+		// a read changes nothing
+		const count = viewer.frames;
+		await game.stats();
+		assert.equal(await viewer.waitFrame(changed.gen, 300), null);
+		assert.equal(viewer.frames, count);
+		// pick, the page, the frame, the state, events, and no other host
+		reply = await request(viewer.url + "pick", { x: 32, y: 24 });
+		assert.equal(JSON.parse(reply.body).hit.name, "Ball");
+		assert.deepEqual([fake.sent.at(-1).points, fake.sent.at(-1).stream], [[[32, 24]], viewer.stream]);
+		const page = (await request(viewer.url)).body.toString();
+		assert.ok(page.includes("EventSource") && !page.includes("<script src"));
+		assert.deepEqual((await request(viewer.url + "frame.png")).body, viewer.png());
+		assert.equal(JSON.parse((await request(viewer.url + "state")).body).gen, viewer.frame.gen);
+		assert.equal((await request(viewer.url + "state", undefined, "evil.example")).status, 403);
+		assert.equal((await firstEvent(viewer.url)).gen, viewer.frame.gen);
+		// a write that fails in a frame is thrown at the next call
+		failBatch = true;
+		game.Workspace.Colour = Color3.new(1, 0, 0);
+		await viewer.waitFrame(viewer.frame.gen);
+		await assert.rejects(game.stats(), (error) => error.hint === "Color");
+		failBatch = false;
+		await game.stats();
+		// a fixed size ignores the window's; a following one takes it
+		const follow = await game.view({ open: false });
+		// the generation before the input: the resized frame can be out before the reply to the input is read
+		const before = (await follow.waitFrame(0)).gen;
+		await request(follow.url + "input", { events: [{ type: "resize", width: 300, height: 200 }] });
+		const resized = await follow.waitFrame(before);
+		assert.ok(resized, "no frame after the resize");
+		assert.deepEqual([resized.width, resized.height, follow.controls.height], [300, 200, 200]);
+		await follow.close();
+		assert.ok(!game.viewers.includes(follow));
+	} finally {
+		await game.close();
+	}
+	assert.equal(viewer.closed, true);
+});
+
+test("the Node and Python viewers serve the same page", { skip: !existsSync(new URL("../python/r_object_scene.py", import.meta.url)) && "no Python client beside" }, async () => {
+	const python = readFileSync(new URL("../python/r_object_scene.py", import.meta.url), "utf8").split('_VIEWER_PAGE = r"""')[1].split('"""')[0];
+	const game = await Scene.open({ transport: fakeRObject() });
+	const viewer = new (await import("./r-object-scene.mjs")).Viewer(game, { width: 8, height: 8 });
+	await viewer.listen(0);
+	try {
+		assert.equal((await request(viewer.url)).body.toString(), python);
+	} finally {
+		await game.close();
+	}
+});
+
 const rObject = findRObject();
 test("a scene draws and picks", { skip: !existsSync(rObject) && "no r-object binary (set R_OBJECT_BIN)" }, async () => {
 	const folder = mkdtempSync(path.join(os.tmpdir(), "r-object-scene-node-"));
@@ -457,6 +627,32 @@ test("a tween and an animation", { skip: !existsSync(rObject) && "no r-object bi
 		expected.GetComponents().forEach((want, index) => assert.ok(Math.abs(got[index] - want) < 1e-4, `${index}: ${got[index]} is not ${want}`));
 		await track.stop({ fade: 0 });
 		(await arm.get("Position")).toArray().forEach((value, index) => assert.ok(Math.abs(value - [1, 3.5, 0][index]) < 1e-4));
+	} finally {
+		await game.close();
+	}
+});
+
+test("a live view orbits, picks and follows changes", { skip: !existsSync(rObject) && "no r-object binary (set R_OBJECT_BIN)" }, async () => {
+	const game = await Scene.open({ offline: true });
+	try {
+		Instance.new("Part", game.Workspace, { Name: "Floor", Size: Vector3.new(20, 1, 20), Position: Vector3.new(0, -0.5, 0), Color: Color3.fromRGB(90, 90, 90) });
+		const ball = Instance.new("Part", game.Workspace, { Name: "Ball", Shape: Enum.PartType.Ball, Size: Vector3.new(4, 4, 4), Position: Vector3.new(0, 2, 0) });
+		game.camera.lookAt(Vector3.new(0, 6, 14), Vector3.new(0, 2, 0));
+		const viewer = await game.view({ open: false, width: 160, height: 120 });
+		const first = await viewer.waitFrame(0);
+		assert.equal(first.error, null);
+		assert.deepEqual([...Buffer.from(first.png, "base64").subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
+		// aimed at the ball's surface under the centre
+		assert.ok(Math.abs(viewer.controls.distance - (Math.hypot(4, 14) - 2)) < 0.3, String(viewer.controls.distance));
+		await request(viewer.url + "input", { events: [{ type: "rotate", dx: 40, dy: 0 }] });
+		const turned = await viewer.waitFrame(first.gen);
+		assert.notEqual(turned.png, first.png);
+		assert.notDeepEqual(turned.camera.eye, first.camera.eye);
+		assert.equal(JSON.parse((await request(viewer.url + "pick", { x: 80, y: 60 })).body).hit.name, "Ball");
+		ball.Position = Vector3.new(30, 2, 0);
+		const moved = await viewer.waitFrame(turned.gen);
+		assert.notEqual(moved.png, turned.png);
+		assert.equal(JSON.parse((await request(viewer.url + "pick", { x: 80, y: 60 })).body).hit.name, "Floor");
 	} finally {
 		await game.close();
 	}

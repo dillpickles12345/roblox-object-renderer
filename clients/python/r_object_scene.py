@@ -21,10 +21,11 @@ import sys
 import threading
 import time
 from collections import OrderedDict, deque
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 PROTOCOL = 1
 
-__all__ = ["Scene", "Instance", "Vector3", "Vector2", "Color3", "CFrame", "UDim2", "Enum", "EnumItem", "EnumValue", "BrickColor", "TweenInfo", "Tween", "AnimationTrack", "RObjectError", "Hit", "Recording", "StdioTransport", "find_r_object", "look_at"]
+__all__ = ["Scene", "Instance", "Vector3", "Vector2", "Color3", "CFrame", "UDim2", "Enum", "EnumItem", "EnumValue", "BrickColor", "TweenInfo", "Tween", "AnimationTrack", "RObjectError", "Hit", "Recording", "StdioTransport", "OrbitControls", "Viewer", "find_r_object", "look_at"]
 
 
 class RObjectError(Exception):
@@ -484,6 +485,42 @@ def _unmatched(message, id):
 	return {"ok": False, "error": {"code": code, "message": f"r-object sent a reply {what}, taken as the answer to the oldest waiting request: {text}"}}
 
 
+# ops that change nothing a frame shows: a live viewer does not draw again after them
+_READ_OPS = frozenset(("render", "pick", "get", "find", "tree", "describe", "stats", "hello", "save", "record_start", "record_frame", "record_stop", "release"))
+
+
+class _FairLock:
+	"""A reentrant lock taken in the order it was asked for, so a viewer's frame gets its turn between the calls of a
+	program that calls in a tight loop (threading.RLock lets the thread that let go take it straight back)."""
+
+	def __init__(self):
+		self._cond = threading.Condition(threading.Lock())
+		self._owner = None
+		self._depth = 0
+		self._turns = deque()
+
+	def __enter__(self):
+		me = threading.get_ident()
+		with self._cond:
+			if self._owner == me:
+				self._depth += 1
+				return self
+			turn = object()
+			self._turns.append(turn)
+			while self._owner is not None or self._turns[0] is not turn:
+				self._cond.wait()
+			self._turns.popleft()
+			self._owner, self._depth = me, 1
+		return self
+
+	def __exit__(self, *exc):
+		with self._cond:
+			self._depth -= 1
+			if self._depth == 0:
+				self._owner = None
+				self._cond.notify_all()
+
+
 # ---------------------------------------------------------------------------------------------------- transport
 
 
@@ -744,6 +781,12 @@ class Scene:
 		self._animated = False
 		self.warnings = []
 		self.adapter = None
+		# one caller on the wire at a time (a live viewer renders from threads of its own), taken in turn
+		self._lock = _FairLock()
+		self._viewers = []
+		# a queued write that failed when a viewer's frame sent it: raised at the program's next call
+		self._write_error = None
+		self._last_write = 0.0
 		threading.Thread(target=self._read, daemon=True).start()
 		Scene._current = self
 
@@ -848,21 +891,36 @@ class Scene:
 			raise RObjectError.of(error) if isinstance(error, dict) else RObjectError("internal", str(error))
 		return reply
 
-	def _call(self, request):
-		"""Sends the queued writes and `request` together and waits for both: an error in the writes raises first."""
+	def _call(self, request, quiet_writes=False):
+		"""Sends the queued writes and `request` together and waits for both: an error in the writes raises first.
+		`quiet_writes` (a viewer's frame): an error in the writes is kept for the program's next call instead."""
 		_line(request)
-		pending = self._send_queue()
-		id = self._send(request)
-		if pending is not None:
+		with self._lock:
+			if not quiet_writes:
+				self._raise_write_error()
 			try:
-				self._wait(pending)
-			except RObjectError:
-				try:
-					self._wait(id)
-				except RObjectError:
-					pass
-				raise
-		return self._wait(id)
+				pending = self._send_queue()
+				id = self._send(request)
+				if pending is not None:
+					try:
+						self._wait(pending)
+					except RObjectError as error:
+						if not quiet_writes:
+							try:
+								self._wait(id)
+							except RObjectError:
+								pass
+							raise
+						self._write_error = error
+				return self._wait(id)
+			finally:
+				if request.get("op") not in _READ_OPS:
+					self._touch()
+
+	def _raise_write_error(self):
+		error, self._write_error = self._write_error, None
+		if error is not None:
+			raise error
 
 	def _send_queue(self):
 		if not self._queue:
@@ -872,13 +930,23 @@ class Scene:
 
 	def _enqueue(self, op):
 		_line(op)
-		self._queue.append(op)
+		with self._lock:
+			self._queue.append(op)
+			self._last_write = time.monotonic()
+			self._touch()
+
+	def _touch(self):
+		"""The scene changed (or will once the queue is sent): its viewers draw a new frame."""
+		for viewer in self._viewers:
+			viewer._touch()
 
 	def flush(self):
 		"""Sends the queued writes and waits for them; raises RObjectError at the first that failed."""
-		pending = self._send_queue()
-		if pending is not None:
-			self._wait(pending)
+		with self._lock:
+			self._raise_write_error()
+			pending = self._send_queue()
+			if pending is not None:
+				self._wait(pending)
 
 	def _new_ref(self):
 		self._next_ref += 1
@@ -1077,8 +1145,24 @@ class Scene:
 	def stats(self):
 		return self._call({"op": "stats"})
 
+	def view(self, port=0, open_browser=True, width=None, height=None, controls=None, max_fps=60):
+		"""A live view of the scene in a browser: a Viewer serving one page on http://127.0.0.1:`port`/ (0: a free port;
+		`viewer.url`), opened in the default browser unless `open_browser=False`. Drag orbits, right- or shift-drag pans,
+		the wheel zooms, a double-click picks; every change the program makes (set, create, tween, step, ..) draws a new
+		frame. The frame follows the window's size unless `width` and `height` are given. `controls`: an OrbitControls
+		(default: from the CurrentCamera's view, aimed at what is under its centre). The view draws on a stream of its
+		own and never moves the CurrentCamera. `viewer.close()` (or the scene's close) stops it."""
+		viewer = Viewer(self, port=port, width=width, height=height, controls=controls, max_fps=max_fps)
+		if open_browser:
+			import webbrowser
+
+			webbrowser.open(viewer.url)
+		return viewer
+
 	def close(self):
 		"""Sends what is queued and ends the process."""
+		for viewer in list(self._viewers):
+			viewer.close()
 		try:
 			if not self._closed:
 				self.flush()
@@ -1235,3 +1319,643 @@ class Instance:
 	def __repr__(self):
 		name = self._props.get("Name")
 		return f"<{self._class or 'Instance'} {name!r} ({self._ref})>" if name else f"<{self._class or 'Instance'} ({self._ref})>"
+
+
+# ---------------------------------------------------------------------------------------------------- orbit controls
+
+
+class OrbitControls:
+	"""three.js's OrbitControls as pure math: an eye circling a `target` (Y up), turned by angles, panned across the
+	screen and zoomed toward the target. `camera()` is the render camera ({"mode": "lookAt", "eye", "target", "fov"}),
+	so `game.render(camera=controls.camera())` draws the view without moving the scene's CurrentCamera.
+
+		controls = OrbitControls(eye=(10, 8, 10), target=(0, 1, 0))
+		controls.rotate(math.radians(90), 0)   # as a drag to the right: the eye goes a quarter turn round
+		controls.zoom(2)                       # half as far from the target
+		game.render("a.png", camera=controls.camera())
+
+	Angles are three.js's spherical ones about the target: `azimuth` round the Y axis (0 on +Z, +pi/2 on +X) and
+	`polar` down from +Y (pi/2 level with the target). Limits: `min_distance` / `max_distance`, `min_polar_angle` /
+	`max_polar_angle`, `min_azimuth_angle` / `max_azimuth_angle` (radians, as three.js wraps them). With
+	`enable_damping`, rotate and pan only gather movement and each `update()` (once a frame) applies `damping_factor` of
+	what is left, so the view glides to a stop; without it each call moves the camera at once."""
+
+	EPS = 1e-6
+
+	def __init__(self, eye=(10.0, 8.0, 10.0), target=(0.0, 0.0, 0.0), fov=70.0, min_distance=0.0, max_distance=math.inf, min_polar_angle=0.0, max_polar_angle=math.pi, min_azimuth_angle=-math.inf, max_azimuth_angle=math.inf, enable_damping=False, damping_factor=0.05, rotate_speed=1.0, pan_speed=1.0, zoom_speed=1.0, height=600):
+		self.eye = Vector3(*eye)
+		self.target = Vector3(*target)
+		#: vertical field of view, degrees (as a Camera's FieldOfView)
+		self.fov = float(fov)
+		self.min_distance, self.max_distance = float(min_distance), float(max_distance)
+		self.min_polar_angle, self.max_polar_angle = float(min_polar_angle), float(max_polar_angle)
+		self.min_azimuth_angle, self.max_azimuth_angle = float(min_azimuth_angle), float(max_azimuth_angle)
+		self.enable_damping, self.damping_factor = bool(enable_damping), float(damping_factor)
+		self.rotate_speed, self.pan_speed, self.zoom_speed = float(rotate_speed), float(pan_speed), float(zoom_speed)
+		#: the viewport's height in pixels: what drag() and pan() measure pixels against
+		self.height = height
+		self._delta_azimuth = 0.0
+		self._delta_polar = 0.0
+		self._pan = Vector3()
+		self._scale = 1.0
+		self.update()
+
+	@classmethod
+	def from_cframe(cls, components, fov=70.0, distance=None, **options):
+		"""Controls looking as a camera CFrame (12 components, as a render reply's `camera` gives them) looks, the target
+		`distance` studs in front (default: where the view meets the ground plane Y = 0, else 20 studs)."""
+		eye = Vector3(*components[:3])
+		look = Vector3(-components[5], -components[8], -components[11]).Unit
+		if distance is None or not distance > 0:
+			distance = -eye.Y / look.Y if look.Y < -0.05 and eye.Y > 0 else 20.0
+			distance = min(max(distance, 1.0), 1000.0)
+		return cls(eye=eye, target=eye + look * distance, fov=fov, **options)
+
+	def set(self, eye, target=None):
+		"""Places the eye (and the target), within the limits; movement still gliding is dropped."""
+		self.eye = Vector3(*eye)
+		if target is not None:
+			self.target = Vector3(*target)
+		self._delta_azimuth = self._delta_polar = 0.0
+		self._pan = Vector3()
+		self._scale = 1.0
+		self.update()
+		return self
+
+	@property
+	def distance(self):
+		return (self.eye - self.target).Magnitude
+
+	@property
+	def azimuth(self):
+		return self._spherical(self.eye - self.target)[1]
+
+	@property
+	def polar(self):
+		return self._spherical(self.eye - self.target)[2]
+
+	@staticmethod
+	def _spherical(offset):
+		radius = offset.Magnitude
+		if radius == 0:
+			return 0.0, 0.0, 0.0
+		return radius, math.atan2(offset.X, offset.Z), math.acos(max(-1.0, min(1.0, offset.Y / radius)))
+
+	def _changed(self):
+		return self.update() if not self.enable_damping else False
+
+	def rotate(self, dx, dy):
+		"""Turns the view as a drag by these angles (radians) does in three.js: `dx` to the right takes the eye the other
+		way round the target (azimuth - dx), `dy` down raises it (polar - dy)."""
+		self._delta_azimuth -= dx
+		self._delta_polar -= dy
+		return self._changed()
+
+	def drag(self, dx, dy):
+		"""rotate() for a mouse drag of `dx`, `dy` pixels: the viewport's height is a full turn (three.js's rule)."""
+		turn = 2 * math.pi * self.rotate_speed / max(1, self.height)
+		return self.rotate(dx * turn, dy * turn)
+
+	def pan(self, dx, dy):
+		"""Slides the eye and the target across the screen so the point at the target follows a drag of `dx`, `dy` pixels
+		(right and down) in a viewport `height` pixels tall."""
+		look = (self.target - self.eye).Unit
+		right = look.Cross(Vector3(0, 1, 0))
+		if right.Magnitude < 1e-9:
+			right = look.Cross(Vector3(1, 0, 0))
+		right = right.Unit
+		up = right.Cross(look)
+		per_pixel = 2 * self.distance * math.tan(math.radians(self.fov) / 2) / max(1, self.height) * self.pan_speed
+		self._pan = self._pan + right * (-dx * per_pixel) + up * (dy * per_pixel)
+		return self._changed()
+
+	def zoom(self, factor):
+		"""Moves the eye toward the target: the distance is divided by `factor` (2: half as far; 0.5: twice as far)."""
+		if factor > 0 and math.isfinite(factor):
+			self._scale /= factor ** self.zoom_speed
+		# with damping too, the next update() applies a zoom whole, as three.js does
+		return self._changed()
+
+	def update(self):
+		"""Applies the gathered movement within the limits and places the eye. Returns whether the camera moved. With
+		damping, call it once a frame while it returns True."""
+		radius, azimuth, polar = self._spherical(self.eye - self.target)
+		share = self.damping_factor if self.enable_damping else 1.0
+		azimuth += self._delta_azimuth * share
+		polar += self._delta_polar * share
+		low, high = self.min_azimuth_angle, self.max_azimuth_angle
+		if math.isfinite(low) and math.isfinite(high):
+			low = low + 2 * math.pi if low < -math.pi else low - 2 * math.pi if low > math.pi else low
+			high = high + 2 * math.pi if high < -math.pi else high - 2 * math.pi if high > math.pi else high
+			if low <= high:
+				azimuth = max(low, min(high, azimuth))
+			else:
+				azimuth = max(low, azimuth) if azimuth > (low + high) / 2 else min(high, azimuth)
+		polar = max(self.min_polar_angle, min(self.max_polar_angle, polar))
+		polar = max(self.EPS, min(math.pi - self.EPS, polar))
+		target = self.target + self._pan * share
+		radius = max(self.min_distance, min(self.max_distance, radius * self._scale))
+		sin_polar = math.sin(polar)
+		eye = target + Vector3(radius * sin_polar * math.sin(azimuth), radius * math.cos(polar), radius * sin_polar * math.cos(azimuth))
+		moved = (eye - self.eye).Dot(eye - self.eye) > self.EPS or (target - self.target).Dot(target - self.target) > self.EPS
+		self.eye, self.target = eye, target
+		self._scale = 1.0
+		if self.enable_damping:
+			keep = 1.0 - self.damping_factor
+			self._delta_azimuth *= keep
+			self._delta_polar *= keep
+			self._pan = self._pan * keep
+			if abs(self._delta_azimuth) < 1e-7 and abs(self._delta_polar) < 1e-7 and self._pan.Magnitude < 1e-7:
+				self._delta_azimuth = self._delta_polar = 0.0
+				self._pan = Vector3()
+		else:
+			self._delta_azimuth = self._delta_polar = 0.0
+			self._pan = Vector3()
+		return moved
+
+	@property
+	def moving(self):
+		"""Whether damped movement is still to come (call update() again)."""
+		return bool(self._delta_azimuth or self._delta_polar or self._pan.Magnitude)
+
+	def camera(self):
+		"""The render camera: {"mode": "lookAt", "eye": [x, y, z], "target": [x, y, z], "fov": degrees}."""
+		return {"mode": "lookAt", "eye": list(self.eye), "target": list(self.target), "fov": self.fov}
+
+	def apply(self, scene):
+		"""Aims the scene's CurrentCamera as these controls look (its CFrame and FieldOfView)."""
+		scene.camera.lookAt(self.eye, self.target)
+		scene.Workspace.CurrentCamera.FieldOfView = self.fov
+
+	def __repr__(self):
+		return f"OrbitControls(eye={self.eye}, target={self.target}, distance={self.distance:.3f}, azimuth={math.degrees(self.azimuth):.2f} deg, polar={math.degrees(self.polar):.2f} deg)"
+
+
+# ---------------------------------------------------------------------------------------------------- live viewer
+
+_view_streams = iter(range(1, 1 << 30))
+
+
+def _number(value, low=-1e5, high=1e5):
+	"""A number from the page, finite and within bounds (0 when it is not one)."""
+	try:
+		value = float(value)
+	except (TypeError, ValueError):
+		return 0.0
+	return max(low, min(high, value)) if math.isfinite(value) else 0.0
+
+
+class _ViewHandler(BaseHTTPRequestHandler):
+	"""The viewer's HTTP side: GET / (the page), /events (frames as Server-Sent Events), /frame.png, /state; POST /input
+	(orbit, pan, zoom, resize, reset) and /pick."""
+
+	viewer = None
+	server_version = "r-object-scene-view"
+
+	def log_message(self, *args):
+		pass
+
+	def _local(self):
+		# a page on another site cannot drive the view through a name that points here (DNS rebinding)
+		host = (self.headers.get("Host") or "").rsplit(":", 1)[0]
+		if host in ("127.0.0.1", "localhost"):
+			return True
+		self._send(403, b"forbidden", "text/plain")
+		return False
+
+	def _send(self, status, body, kind):
+		self.send_response(status)
+		self.send_header("Content-Type", kind)
+		self.send_header("Content-Length", str(len(body)))
+		self.send_header("Cache-Control", "no-store")
+		self.end_headers()
+		self.wfile.write(body)
+
+	def _json(self, value, status=200):
+		self._send(status, json.dumps(value, allow_nan=False).encode("utf-8"), "application/json")
+
+	def do_GET(self):
+		if not self._local():
+			return
+		path = self.path.split("?", 1)[0]
+		viewer = self.viewer
+		try:
+			if path == "/":
+				self._send(200, _VIEWER_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+			elif path == "/events":
+				viewer._events(self)
+			elif path == "/frame.png":
+				frame = viewer.frame
+				if frame is None or not frame.get("png"):
+					self._send(404, b"no frame yet", "text/plain")
+				else:
+					self._send(200, base64.b64decode(frame["png"]), "image/png")
+			elif path == "/state":
+				frame = viewer.frame
+				self._json(dict({key: value for key, value in (frame or {}).items() if key != "png"}, url=viewer.url, frames=viewer.frames))
+			else:
+				self._send(404, b"not found", "text/plain")
+		except (ConnectionError, OSError):
+			pass
+
+	def do_POST(self):
+		if not self._local():
+			return
+		try:
+			length = int(self.headers.get("Content-Length") or 0)
+			if not 0 <= length <= 65536:
+				return self._send(413, b"too large", "text/plain")
+			try:
+				body = json.loads(self.rfile.read(length) or b"{}")
+			except ValueError:
+				return self._json({"error": "not JSON"}, 400)
+			if not isinstance(body, dict):
+				return self._json({"error": "not a JSON object"}, 400)
+			path = self.path.split("?", 1)[0]
+			if path == "/input":
+				events = body.get("events")
+				self._json({"camera": self.viewer._input(events if isinstance(events, list) else [body])})
+			elif path == "/pick":
+				self._json(self.viewer._pick(_number(body.get("x"), 0, 8192), _number(body.get("y"), 0, 8192)))
+			else:
+				self._send(404, b"not found", "text/plain")
+		except (ConnectionError, OSError):
+			pass
+
+
+class Viewer:
+	"""A live view of a scene in a browser (Scene.view): one page on 127.0.0.1 showing the newest frame, drawn again
+	whenever the program changes the scene or the page turns the camera.
+
+	- The page: drag orbits, right-, middle- or shift-drag pans, the wheel zooms, a double-click picks (the part's name,
+	  class, ref and path); frame time and fps in the top left corner.
+	- Frames are drawn on a stream of the viewer's own (`stream`) from `controls` (an OrbitControls), so the
+	  CurrentCamera, the main stream and its recordings are untouched. They come as PNGs from r-object's memory
+	  (`out: {"base64": true}`) and go to the page as Server-Sent Events.
+	- One caller is on the wire at a time: the viewer's frames and the program's calls take turns. The queued writes go
+	  with the next frame (a short pause first while the program is still writing); an error in them is raised at the
+	  program's next call.
+	- `frame` is the newest frame (gen, png as base64, ms, r_object_ms, fps, width, height, time, camera, error);
+	  `wait_frame(after)` waits for a newer one. `wait()` blocks until the viewer is closed (or Ctrl+C)."""
+
+	def __init__(self, scene, port=0, width=None, height=None, controls=None, max_fps=60, stream=None):
+		self.scene = scene
+		self.stream = stream or f"view{next(_view_streams)}"
+		self._follow = not (width and height)
+		self.width, self.height = int(width or 800), int(height or 600)
+		self.max_fps = max_fps
+		#: the OrbitControls frames are drawn from (None until the first frame aims them at the CurrentCamera's view)
+		self.controls = controls
+		self._home = (Vector3(*controls.eye), Vector3(*controls.target)) if controls else None
+		self._cond = threading.Condition()
+		self._dirty = True
+		self._closed = False
+		self._frame = None
+		#: frames drawn so far
+		self.frames = 0
+		self._times = deque(maxlen=240)
+		#: the last error drawing a frame (None after a good one)
+		self.error = None
+		handler = type("ViewHandler", (_ViewHandler,), {"viewer": self})
+		self._server = ThreadingHTTPServer(("127.0.0.1", port), handler)
+		self._server.daemon_threads = True
+		self._server.block_on_close = False
+		self.port = self._server.server_address[1]
+		self.url = f"http://127.0.0.1:{self.port}/"
+		scene._viewers.append(self)
+		threading.Thread(target=self._server.serve_forever, kwargs={"poll_interval": 0.25}, daemon=True).start()
+		self._thread = threading.Thread(target=self._run, daemon=True)
+		self._thread.start()
+
+	def __enter__(self):
+		return self
+
+	def __exit__(self, *exc):
+		self.close()
+
+	def __repr__(self):
+		return f"Viewer({self.url}, {self.width} x {self.height}, {self.frames} frames)"
+
+	@property
+	def frame(self):
+		with self._cond:
+			return self._frame
+
+	def png(self):
+		"""The newest frame's PNG bytes (None before the first)."""
+		frame = self.frame
+		return base64.b64decode(frame["png"]) if frame and frame.get("png") else None
+
+	def wait_frame(self, after=None, timeout=30):
+		"""Waits for a frame newer than generation `after` (default: the newest now) and returns it, or None on timeout."""
+		with self._cond:
+			if after is None:
+				after = self._frame["gen"] if self._frame else 0
+			self._cond.wait_for(lambda: self._closed or (self._frame is not None and self._frame["gen"] > after), timeout)
+			frame = self._frame
+		return frame if frame is not None and frame["gen"] > after else None
+
+	def wait(self, timeout=None):
+		"""Blocks until the viewer is closed, `timeout` seconds pass, or Ctrl+C (which closes it)."""
+		deadline = None if timeout is None else time.monotonic() + timeout
+		try:
+			while not self._closed and (deadline is None or time.monotonic() < deadline):
+				with self._cond:
+					self._cond.wait(0.25)
+		except KeyboardInterrupt:
+			self.close()
+
+	def look_at(self, eye, target):
+		"""Moves the view (the controls' eye and target) and draws it."""
+		with self._cond:
+			if self.controls is None:
+				self.controls = OrbitControls(eye=eye, target=target, height=self.height)
+				self._home = (Vector3(*eye), Vector3(*target))
+			else:
+				self.controls.set(eye, target)
+		self._touch()
+
+	def redraw(self):
+		"""Draws a new frame now (the scene's changes are noticed by themselves)."""
+		self._touch()
+
+	def close(self):
+		"""Stops drawing, closes the page's connections and the server."""
+		with self._cond:
+			if self._closed:
+				return
+			self._closed = True
+			self._cond.notify_all()
+		self._server.shutdown()
+		self._server.server_close()
+		if self in self.scene._viewers:
+			self.scene._viewers.remove(self)
+		if threading.current_thread() is not self._thread:
+			self._thread.join(10)
+
+	# -- drawing
+
+	def _touch(self):
+		with self._cond:
+			self._dirty = True
+			self._cond.notify_all()
+
+	def _settle(self):
+		"""While the program is still queueing writes, waits for a 30 ms pause (at most 0.2 s), so a loop building many
+		instances goes out in one batch rather than a frame's worth at a time."""
+		deadline = time.monotonic() + 0.2
+		while self.scene._queue and not self._closed:
+			now = time.monotonic()
+			quiet = now - self.scene._last_write
+			if quiet >= 0.03 or now >= deadline:
+				return
+			time.sleep(min(0.03 - quiet, deadline - now))
+
+	def _aim(self):
+		"""Controls looking as the CurrentCamera looks (or the default orbit, which frames the scene), aimed at what is under
+		the frame's centre."""
+		scene = self.scene
+		reply = scene._call({"op": "render", "view": {"width": self.width, "height": self.height}, "stream": self.stream, "out": {"none": True}}, quiet_writes=True)
+		camera = reply["camera"]
+		hit = scene._call({"op": "pick", "points": [[self.width // 2, self.height // 2]], "stream": self.stream}, quiet_writes=True)["hits"][0]
+		controls = OrbitControls.from_cframe(camera["components"], camera.get("fov", 70), hit["distance"] if hit else None, height=self.height)
+		with self._cond:
+			if self.controls is None:
+				self.controls = controls
+				self._home = (Vector3(*controls.eye), Vector3(*controls.target))
+
+	def _run(self):
+		while True:
+			with self._cond:
+				while not self._dirty and not self._closed:
+					self._cond.wait()
+				if self._closed:
+					return
+				self._dirty = False
+			self._settle()
+			started = time.perf_counter()
+			try:
+				if self.controls is None:
+					self._aim()
+				with self._cond:
+					width, height = self.width, self.height
+					self.controls.height = height
+					gliding = self.controls.update() if self.controls.enable_damping else False
+					camera = self.controls.camera()
+				request = {"op": "render", "view": {"width": width, "height": height}, "camera": camera, "stream": self.stream, "out": {"base64": True}}
+				reply = self.scene._call(request, quiet_writes=True)
+			except Exception as error:  # a frame that fails is shown on the page; the viewer goes on
+				self.error = str(error) if isinstance(error, RObjectError) else f"{type(error).__name__}: {error}"
+				self._publish(None, None, None, None)
+				if self.scene._closed:
+					return
+				time.sleep(0.25)
+				continue
+			ms = (time.perf_counter() - started) * 1000
+			self.error = None
+			self._publish(reply, camera, ms, (width, height))
+			if gliding or (self.controls.enable_damping and self.controls.moving):
+				self._touch()
+			if self.max_fps:
+				left = 1.0 / self.max_fps - (time.perf_counter() - started)
+				if left > 0:
+					time.sleep(left)
+
+	def _publish(self, reply, camera, ms, size):
+		now = time.monotonic()
+		with self._cond:
+			previous = self._frame or {}
+			if reply is None:
+				# an error: the last picture stays, the page shows the error
+				blank = {"png": None, "ms": None, "r_object_ms": None, "fps": 0.0, "width": self.width, "height": self.height, "time": None, "camera": None}
+				frame = dict(blank, **previous)
+				frame.update(gen=previous.get("gen", 0) + 1, error=self.error)
+			else:
+				self.frames += 1
+				self._times.append(now)
+				recent = [moment for moment in self._times if now - moment <= 1.0]
+				span = recent[-1] - recent[0] if len(recent) > 1 else 0
+				r_object_ms = ((reply.get("stats") or {}).get("ms") or {}).get("total")
+				frame = {"gen": previous.get("gen", 0) + 1, "png": reply.get("data"), "ms": round(ms, 2), "r_object_ms": r_object_ms, "fps": round((len(recent) - 1) / span, 1) if span > 0 else 0.0, "width": size[0], "height": size[1], "time": reply.get("time"), "camera": camera, "error": None}
+			self._frame = frame
+			self._cond.notify_all()
+
+	# -- the page's requests
+
+	def _events(self, handler):
+		handler.send_response(200)
+		handler.send_header("Content-Type", "text/event-stream")
+		handler.send_header("Cache-Control", "no-store")
+		handler.end_headers()
+		last = None
+		while True:
+			with self._cond:
+				self._cond.wait_for(lambda: self._closed or (self._frame is not None and self._frame["gen"] != last), 15)
+				if self._closed:
+					return
+				frame = self._frame
+			if frame is None or frame["gen"] == last:
+				handler.wfile.write(b": ping\n\n")
+			else:
+				handler.wfile.write(b"data: " + json.dumps(frame).encode("utf-8") + b"\n\n")
+				last = frame["gen"]
+			handler.wfile.flush()
+
+	def _input(self, events):
+		with self._cond:
+			controls = self.controls
+			for event in events[:64]:
+				if not isinstance(event, dict):
+					continue
+				kind = event.get("type")
+				if kind == "resize":
+					if self._follow:
+						self.width = int(_number(event.get("width"), 16, 4096)) or self.width
+						self.height = int(_number(event.get("height"), 16, 4096)) or self.height
+						if controls is not None:
+							controls.height = self.height
+				elif controls is None:
+					continue
+				elif kind == "rotate":
+					controls.drag(_number(event.get("dx")), _number(event.get("dy")))
+				elif kind == "pan":
+					controls.pan(_number(event.get("dx")), _number(event.get("dy")))
+				elif kind == "zoom":
+					factor = _number(event.get("factor"), 1e-3, 1e3)
+					if factor > 0:
+						controls.zoom(factor)
+				elif kind == "reset" and self._home:
+					controls.set(*self._home)
+			self._dirty = True
+			self._cond.notify_all()
+			return controls.camera() if controls is not None else None
+
+	def _pick(self, x, y):
+		if self.frame is None or self.frames == 0:
+			return {"hit": None, "error": "no frame yet"}
+		try:
+			reply = self.scene._call({"op": "pick", "points": [[int(x), int(y)]], "stream": self.stream}, quiet_writes=True)
+		except RObjectError as error:
+			return {"hit": None, "error": str(error)}
+		return {"hit": reply["hits"][0], "x": int(x), "y": int(y)}
+
+
+# the viewer's page: self-contained (no CDN), the same in the Node client (r-object-scene.mjs)
+_VIEWER_PAGE = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>r-object scene</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#1d1f21;color:#e8e8e8;font:12px/1.45 system-ui,sans-serif}
+#frame{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;cursor:grab;touch-action:none;user-select:none;-webkit-user-drag:none}
+#frame.dragging{cursor:grabbing}
+.box{position:absolute;padding:4px 8px;border-radius:4px;background:rgba(0,0,0,.55);white-space:pre;pointer-events:none}
+#stats{top:8px;left:8px;font-variant-numeric:tabular-nums}
+#pick{left:8px;bottom:8px;display:none}
+#help{right:8px;bottom:8px;opacity:.75}
+.error{color:#ff8a80}
+</style></head><body>
+<img id="frame" alt="" draggable="false">
+<div id="stats" class="box">waiting for the first frame</div>
+<div id="pick" class="box"></div>
+<div id="help" class="box">drag: orbit · right/shift-drag: pan · wheel: zoom · double-click: pick · R: reset</div>
+<script>
+"use strict";
+const img = document.getElementById("frame"), statsBox = document.getElementById("stats"), pickBox = document.getElementById("pick");
+let meta = null, lastAt = 0;
+function show() {
+	if (!meta) return;
+	const idle = performance.now() - lastAt > 1000;
+	const rObject = meta.r_object_ms != null ? " (r-object " + meta.r_object_ms.toFixed(1) + " ms)" : "";
+	let text = meta.width + " \u00d7 " + meta.height + "  frame " + (meta.ms != null ? meta.ms.toFixed(1) : "-") + " ms" + rObject + "\n" + (idle ? "idle" : meta.fps.toFixed(0) + " fps");
+	if (meta.time != null) text += "  t " + meta.time.toFixed(2) + " s";
+	statsBox.textContent = text;
+	if (meta.error) {
+		const line = document.createElement("div");
+		line.className = "error";
+		line.textContent = meta.error;
+		statsBox.appendChild(line);
+	}
+}
+setInterval(show, 500);
+const events = new EventSource("events");
+events.onmessage = (event) => {
+	const frame = JSON.parse(event.data);
+	if (frame.png && (!meta || frame.png !== meta.png)) img.src = "data:image/png;base64," + frame.png;
+	meta = frame;
+	lastAt = performance.now();
+	show();
+};
+// where the picture is drawn in the element (object-fit: contain), and its scale from render pixels to CSS pixels
+function geometry() {
+	const box = img.getBoundingClientRect();
+	const width = (meta && meta.width) || img.naturalWidth || box.width, height = (meta && meta.height) || img.naturalHeight || box.height;
+	const scale = Math.min(box.width / width, box.height / height) || 1;
+	return { scale, left: box.left + (box.width - width * scale) / 2, top: box.top + (box.height - height * scale) / 2, width, height };
+}
+// input is gathered and sent one request at a time, so a fast drag never piles up requests
+const gathered = { rotate: [0, 0], pan: [0, 0], zoom: 1, resize: null, reset: false };
+let sending = false;
+function send() {
+	if (sending) return;
+	const list = [];
+	if (gathered.resize) { list.push(Object.assign({ type: "resize" }, gathered.resize)); gathered.resize = null; }
+	if (gathered.reset) { list.push({ type: "reset" }); gathered.reset = false; }
+	for (const kind of ["rotate", "pan"]) {
+		const [dx, dy] = gathered[kind];
+		if (dx || dy) list.push({ type: kind, dx, dy });
+		gathered[kind] = [0, 0];
+	}
+	if (gathered.zoom !== 1) { list.push({ type: "zoom", factor: gathered.zoom }); gathered.zoom = 1; }
+	if (!list.length) return;
+	sending = true;
+	fetch("input", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ events: list }) }).catch(() => {}).finally(() => { sending = false; send(); });
+}
+let drag = null;
+img.addEventListener("pointerdown", (event) => {
+	const pan = event.button === 1 || event.button === 2 || event.shiftKey || event.ctrlKey || event.metaKey;
+	drag = { kind: pan ? "pan" : "rotate", x: event.clientX, y: event.clientY };
+	img.setPointerCapture(event.pointerId);
+	img.classList.add("dragging");
+	event.preventDefault();
+});
+img.addEventListener("pointermove", (event) => {
+	if (!drag) return;
+	const { scale } = geometry();
+	gathered[drag.kind][0] += (event.clientX - drag.x) / scale;
+	gathered[drag.kind][1] += (event.clientY - drag.y) / scale;
+	drag.x = event.clientX;
+	drag.y = event.clientY;
+	send();
+});
+function release() { drag = null; img.classList.remove("dragging"); }
+img.addEventListener("pointerup", release);
+img.addEventListener("pointercancel", release);
+img.addEventListener("contextmenu", (event) => event.preventDefault());
+img.addEventListener("wheel", (event) => {
+	event.preventDefault();
+	const lines = event.deltaMode === 1 ? 33 : event.deltaMode === 2 ? 400 : 1;
+	// up (deltaY < 0) comes closer: a factor over 1
+	gathered.zoom *= Math.pow(0.95, (event.deltaY * lines) / 100);
+	send();
+}, { passive: false });
+img.addEventListener("dblclick", (event) => {
+	const g = geometry();
+	const x = Math.floor((event.clientX - g.left) / g.scale), y = Math.floor((event.clientY - g.top) / g.scale);
+	if (x < 0 || y < 0 || x >= g.width || y >= g.height) return;
+	fetch("pick", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ x, y }) }).then((reply) => reply.json()).then((reply) => {
+		const hit = reply.hit;
+		pickBox.style.display = "block";
+		pickBox.textContent = reply.error ? reply.error : hit ? hit.name + "  " + hit["class"] + "  ref " + hit.ref + "\n" + (hit.path || "") + (hit.distance != null ? "\n" + hit.distance.toFixed(2) + " studs away" : "") : "sky (" + x + ", " + y + ")";
+	}).catch(() => {});
+});
+window.addEventListener("keydown", (event) => { if (event.key === "r" || event.key === "R") { gathered.reset = true; send(); } });
+let resizeTimer = 0;
+function resized() {
+	gathered.resize = { width: Math.round(window.innerWidth), height: Math.round(window.innerHeight) };
+	send();
+}
+window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(resized, 150); });
+resized();
+</script>
+</body></html>
+"""

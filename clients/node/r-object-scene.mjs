@@ -13,6 +13,7 @@
 
 import { spawn } from "node:child_process";
 import { existsSync } from "node:fs";
+import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createInterface } from "node:readline";
@@ -477,6 +478,9 @@ function unmatched(message) {
 	return { ok: false, error: { code, message: `r-object sent a reply ${what}, taken as the answer to the oldest waiting request: ${text}` } };
 }
 
+// ops that change nothing a frame shows: a live viewer does not draw again after them
+const READ_OPS = new Set(["render", "pick", "get", "find", "tree", "describe", "stats", "hello", "save", "record_start", "record_frame", "record_stop", "release"]);
+
 // ------------------------------------------------------------------------------------------------ transport
 
 /** The r-object binary: $R_OBJECT_BIN, else this checkout's target/release build, else `r-object` on the PATH. */
@@ -542,6 +546,11 @@ export class Scene {
 		this.animated = false;
 		this.warnings = [];
 		this.closed = false;
+		// live viewers (game.view), told of every change; a queued write that failed when a viewer's frame sent it,
+		// thrown at the program's next call
+		this.viewers = [];
+		this.writeError = null;
+		this.lastWrite = 0;
 		transport.onLine((line) => this.#receive(line));
 		transport.onClose?.(() => {
 			this.closed = true;
@@ -633,21 +642,60 @@ export class Scene {
 	enqueue(op) {
 		toLine(op);
 		this.queue.push(op);
+		this.lastWrite = Date.now();
+		this.touch();
 	}
 
-	/** Sends the queued writes and `request` together; an error in the writes throws first. */
-	async call(request) {
+	/** The scene changed (or will once the queue is sent): its viewers draw a new frame. */
+	touch() {
+		for (const viewer of this.viewers) viewer.touch();
+	}
+
+	#throwWriteError() {
+		const error = this.writeError;
+		this.writeError = null;
+		if (error) throw error;
+	}
+
+	/** Sends the queued writes and `request` together; an error in the writes throws first. `quietWrites` (a viewer's
+	 * frame): an error in the writes is kept for the program's next call instead. */
+	async call(request, { quietWrites = false } = {}) {
 		toLine(request);
+		if (!quietWrites) this.#throwWriteError();
 		const writes = this.#sendQueue();
 		const reply = this.#send(request);
-		if (writes) await writes;
+		if (!READ_OPS.has(request.op)) this.touch();
+		if (writes) {
+			if (quietWrites) {
+				try {
+					await writes;
+				} catch (error) {
+					this.writeError = error;
+				}
+			} else await writes;
+		}
 		return reply;
 	}
 
 	/** Sends the queued writes and waits for them. */
 	async flush() {
+		this.#throwWriteError();
 		const writes = this.#sendQueue();
 		if (writes) await writes;
+	}
+
+	/** A live view of the scene in a browser: a Viewer serving one page on http://127.0.0.1:`port`/ (0: a free port;
+	 * `viewer.url`), opened in the default browser unless `open: false`. Drag orbits, right- or shift-drag pans, the
+	 * wheel zooms, a double-click picks; every change the program makes (set, create, tween, step, ..) draws a new frame.
+	 * The frame follows the window's size unless `width` and `height` are given. `controls`: an OrbitControls (default:
+	 * from the CurrentCamera's view, aimed at what is under its centre). It draws on a stream of its own and never moves
+	 * the CurrentCamera. `await viewer.close()` (or the scene's close) stops it; until then it keeps Node running.
+	 * { port = 0, open = true, width, height, controls, maxFps = 60 } */
+	async view({ port = 0, open = true, width, height, controls, maxFps = 60 } = {}) {
+		const viewer = new Viewer(this, { width, height, controls, maxFps });
+		await viewer.listen(port);
+		if (open) openBrowser(viewer.url);
+		return viewer;
 	}
 
 	newRef() {
@@ -811,6 +859,7 @@ export class Scene {
 
 	/** Sends what is queued and ends the process. */
 	async close() {
+		for (const viewer of [...this.viewers]) await viewer.close();
 		try {
 			if (!this.closed) await this.flush();
 		} finally {
@@ -927,3 +976,560 @@ export const Instance = {
 		return instance;
 	},
 };
+
+// ------------------------------------------------------------------------------------------------ orbit controls
+
+const EPS = 1e-6;
+
+function toVector(point) {
+	return point instanceof Vector3 ? new Vector3(point.X, point.Y, point.Z) : new Vector3(...point);
+}
+
+function spherical(offset) {
+	const radius = offset.Magnitude;
+	if (radius === 0) return [0, 0, 0];
+	return [radius, Math.atan2(offset.X, offset.Z), Math.acos(Math.max(-1, Math.min(1, offset.Y / radius)))];
+}
+
+/** three.js's OrbitControls as pure math: an eye circling a `target` (Y up), turned by angles, panned across the screen
+ * and zoomed toward the target. `camera()` is the render camera ({ mode: "lookAt", eye, target, fov }), so
+ * `game.render({ camera: controls.camera() })` draws the view without moving the scene's CurrentCamera.
+ *
+ *   const controls = new OrbitControls({ eye: [10, 8, 10], target: [0, 1, 0] });
+ *   controls.rotate(Math.PI / 2, 0); // as a drag to the right: the eye goes a quarter turn round
+ *   controls.zoom(2);                // half as far from the target
+ *
+ * Angles are three.js's spherical ones about the target: `azimuth` round the Y axis (0 on +Z, +PI/2 on +X) and `polar`
+ * down from +Y (PI/2 level with the target). Limits: minDistance / maxDistance, minPolarAngle / maxPolarAngle,
+ * minAzimuthAngle / maxAzimuthAngle (radians, wrapped as three.js wraps them). With `enableDamping`, rotate and pan only
+ * gather movement and each `update()` (once a frame, while `moving`) applies `dampingFactor` of what is left; without it
+ * each call moves the camera at once. */
+export class OrbitControls {
+	constructor({ eye = [10, 8, 10], target = [0, 0, 0], fov = 70, minDistance = 0, maxDistance = Infinity, minPolarAngle = 0, maxPolarAngle = Math.PI, minAzimuthAngle = -Infinity, maxAzimuthAngle = Infinity, enableDamping = false, dampingFactor = 0.05, rotateSpeed = 1, panSpeed = 1, zoomSpeed = 1, height = 600 } = {}) {
+		Object.assign(this, { eye: toVector(eye), target: toVector(target), fov, minDistance, maxDistance, minPolarAngle, maxPolarAngle, minAzimuthAngle, maxAzimuthAngle, enableDamping, dampingFactor, rotateSpeed, panSpeed, zoomSpeed, height });
+		this.deltaAzimuth = 0;
+		this.deltaPolar = 0;
+		this.panOffset = new Vector3();
+		this.scale = 1;
+		this.update();
+	}
+	/** Controls looking as a camera CFrame (12 components, as a render reply's `camera` gives them) looks, the target
+	 * `distance` studs in front (default: where the view meets the ground plane Y = 0, else 20 studs). */
+	static fromCFrame(components, fov = 70, distance, options = {}) {
+		const eye = new Vector3(components[0], components[1], components[2]);
+		const look = new Vector3(-components[5], -components[8], -components[11]).Unit;
+		if (!(distance > 0)) distance = Math.min(Math.max(look.Y < -0.05 && eye.Y > 0 ? -eye.Y / look.Y : 20, 1), 1000);
+		return new OrbitControls({ ...options, eye, target: eye.add(look.mul(distance)), fov });
+	}
+	/** Places the eye (and the target), within the limits; movement still gliding is dropped. */
+	set(eye, target) {
+		this.eye = toVector(eye);
+		if (target) this.target = toVector(target);
+		this.deltaAzimuth = this.deltaPolar = 0;
+		this.panOffset = new Vector3();
+		this.scale = 1;
+		this.update();
+		return this;
+	}
+	get distance() {
+		return this.eye.sub(this.target).Magnitude;
+	}
+	get azimuth() {
+		return spherical(this.eye.sub(this.target))[1];
+	}
+	get polar() {
+		return spherical(this.eye.sub(this.target))[2];
+	}
+	/** Whether damped movement is still to come (call update() again). */
+	get moving() {
+		return Boolean(this.deltaAzimuth || this.deltaPolar || this.panOffset.Magnitude);
+	}
+	#changed() {
+		return this.enableDamping ? false : this.update();
+	}
+	/** Turns the view as a drag by these angles (radians) does in three.js: `dx` to the right takes the eye the other way
+	 * round the target (azimuth - dx), `dy` down raises it (polar - dy). */
+	rotate(dx, dy) {
+		this.deltaAzimuth -= dx;
+		this.deltaPolar -= dy;
+		return this.#changed();
+	}
+	/** rotate() for a mouse drag of `dx`, `dy` pixels: the viewport's height is a full turn (three.js's rule). */
+	drag(dx, dy) {
+		const turn = (2 * Math.PI * this.rotateSpeed) / Math.max(1, this.height);
+		return this.rotate(dx * turn, dy * turn);
+	}
+	/** Slides the eye and the target across the screen so the point at the target follows a drag of `dx`, `dy` pixels
+	 * (right and down) in a viewport `height` pixels tall. */
+	pan(dx, dy) {
+		const look = this.target.sub(this.eye).Unit;
+		let right = look.Cross(new Vector3(0, 1, 0));
+		if (right.Magnitude < 1e-9) right = look.Cross(new Vector3(1, 0, 0));
+		right = right.Unit;
+		const up = right.Cross(look);
+		const perPixel = ((2 * this.distance * Math.tan((this.fov * Math.PI) / 360)) / Math.max(1, this.height)) * this.panSpeed;
+		this.panOffset = this.panOffset.add(right.mul(-dx * perPixel)).add(up.mul(dy * perPixel));
+		return this.#changed();
+	}
+	/** Moves the eye toward the target: the distance is divided by `factor` (2: half as far; 0.5: twice as far). */
+	zoom(factor) {
+		if (factor > 0 && Number.isFinite(factor)) this.scale /= factor ** this.zoomSpeed;
+		// with damping too, the next update() applies a zoom whole, as three.js does
+		return this.#changed();
+	}
+	/** Applies the gathered movement within the limits and places the eye. Returns whether the camera moved. With damping,
+	 * call it once a frame while `moving`. */
+	update() {
+		let [radius, azimuth, polar] = spherical(this.eye.sub(this.target));
+		const share = this.enableDamping ? this.dampingFactor : 1;
+		azimuth += this.deltaAzimuth * share;
+		polar += this.deltaPolar * share;
+		let [low, high] = [this.minAzimuthAngle, this.maxAzimuthAngle];
+		if (Number.isFinite(low) && Number.isFinite(high)) {
+			const wrap = (angle) => (angle < -Math.PI ? angle + 2 * Math.PI : angle > Math.PI ? angle - 2 * Math.PI : angle);
+			[low, high] = [wrap(low), wrap(high)];
+			if (low <= high) azimuth = Math.max(low, Math.min(high, azimuth));
+			else azimuth = azimuth > (low + high) / 2 ? Math.max(low, azimuth) : Math.min(high, azimuth);
+		}
+		polar = Math.max(this.minPolarAngle, Math.min(this.maxPolarAngle, polar));
+		polar = Math.max(EPS, Math.min(Math.PI - EPS, polar));
+		const target = this.target.add(this.panOffset.mul(share));
+		radius = Math.max(this.minDistance, Math.min(this.maxDistance, radius * this.scale));
+		const eye = target.add(new Vector3(radius * Math.sin(polar) * Math.sin(azimuth), radius * Math.cos(polar), radius * Math.sin(polar) * Math.cos(azimuth)));
+		const moved = eye.sub(this.eye).Dot(eye.sub(this.eye)) > EPS || target.sub(this.target).Dot(target.sub(this.target)) > EPS;
+		this.eye = eye;
+		this.target = target;
+		this.scale = 1;
+		if (this.enableDamping) {
+			const keep = 1 - this.dampingFactor;
+			this.deltaAzimuth *= keep;
+			this.deltaPolar *= keep;
+			this.panOffset = this.panOffset.mul(keep);
+			if (Math.abs(this.deltaAzimuth) < 1e-7 && Math.abs(this.deltaPolar) < 1e-7 && this.panOffset.Magnitude < 1e-7) {
+				this.deltaAzimuth = this.deltaPolar = 0;
+				this.panOffset = new Vector3();
+			}
+		} else {
+			this.deltaAzimuth = this.deltaPolar = 0;
+			this.panOffset = new Vector3();
+		}
+		return moved;
+	}
+	/** The render camera: { mode: "lookAt", eye: [x, y, z], target: [x, y, z], fov: degrees }. */
+	camera() {
+		return { mode: "lookAt", eye: this.eye.toArray(), target: this.target.toArray(), fov: this.fov };
+	}
+	/** Aims the scene's CurrentCamera as these controls look (its CFrame and FieldOfView). */
+	apply(scene) {
+		scene.camera.lookAt(this.eye, this.target);
+		scene.Workspace.CurrentCamera.FieldOfView = this.fov;
+	}
+}
+
+// ------------------------------------------------------------------------------------------------ live viewer
+
+let viewStreams = 0;
+
+/** A number from the page, finite and within bounds (0 when it is not one). */
+function pageNumber(value, low = -1e5, high = 1e5) {
+	const number = Number(value);
+	return Number.isFinite(number) ? Math.max(low, Math.min(high, number)) : 0;
+}
+
+/** Opens `url` in the default browser, without a console window. */
+function openBrowser(url) {
+	const [command, args] = process.platform === "win32" ? ["cmd", ["/c", "start", "", url]] : process.platform === "darwin" ? ["open", [url]] : ["xdg-open", [url]];
+	try {
+		spawn(command, args, { detached: true, stdio: "ignore", windowsHide: true }).on("error", () => {}).unref();
+	} catch {
+		// no browser to open: the URL is still printed by whoever asked
+	}
+}
+
+/** A live view of a scene in a browser (game.view): one page on 127.0.0.1 showing the newest frame, drawn again whenever
+ * the program changes the scene or the page turns the camera.
+ *
+ * - The page: drag orbits, right-, middle- or shift-drag pans, the wheel zooms, a double-click picks (the part's name,
+ *   class, ref and path); frame time and fps in the top left corner.
+ * - Frames are drawn on a stream of the viewer's own (`stream`) from `controls` (an OrbitControls), so the
+ *   CurrentCamera, the main stream and its recordings are untouched. They come as PNGs from r-object's memory and go to the
+ *   page as Server-Sent Events. One frame is drawn at a time.
+ * - The queued writes go with the next frame; an error in them is thrown at the program's next call.
+ * - `frame` is the newest frame ({ gen, png (base64), ms, r_object_ms, fps, width, height, time, camera, error });
+ *   `await waitFrame(after)` waits for a newer one. */
+export class Viewer {
+	constructor(scene, { width, height, controls, maxFps = 60, stream } = {}) {
+		this.scene = scene;
+		this.stream = stream ?? `view${++viewStreams}`;
+		this.follow = !(width && height);
+		this.width = Math.round(width || 800);
+		this.height = Math.round(height || 600);
+		this.maxFps = maxFps;
+		/** the OrbitControls frames are drawn from (null until the first frame aims them at the CurrentCamera's view) */
+		this.controls = controls ?? null;
+		this.home = controls ? [controls.eye, controls.target] : null;
+		this.frame = null;
+		this.frames = 0;
+		this.error = null;
+		this.closed = false;
+		this.dirty = true;
+		this.times = [];
+		this.clients = new Set();
+		this.waiters = new Set();
+		this.wake = null;
+	}
+
+	async listen(port = 0) {
+		this.server = createServer((request, response) => this.#handle(request, response));
+		await new Promise((resolve, reject) => {
+			this.server.once("error", reject);
+			this.server.listen(port, "127.0.0.1", resolve);
+		});
+		this.port = this.server.address().port;
+		this.url = `http://127.0.0.1:${this.port}/`;
+		this.scene.viewers.push(this);
+		this.done = this.#run();
+		return this;
+	}
+
+	/** Draws a new frame (the scene's changes are noticed by themselves). */
+	touch() {
+		this.dirty = true;
+		const wake = this.wake;
+		this.wake = null;
+		wake?.();
+	}
+	redraw() {
+		this.touch();
+	}
+
+	/** Moves the view (the controls' eye and target) and draws it. */
+	lookAt(eye, target) {
+		if (this.controls) this.controls.set(eye, target);
+		else {
+			this.controls = new OrbitControls({ eye, target, height: this.height });
+			this.home = [this.controls.eye, this.controls.target];
+		}
+		this.touch();
+	}
+
+	/** The newest frame's PNG as a Buffer (null before the first). */
+	png() {
+		return this.frame?.png ? Buffer.from(this.frame.png, "base64") : null;
+	}
+
+	/** Resolves to a frame newer than generation `after` (default: the newest now), or null after `timeout` ms. */
+	waitFrame(after = this.frame?.gen ?? 0, timeout = 30000) {
+		if (this.frame && this.frame.gen > after) return Promise.resolve(this.frame);
+		return new Promise((resolve) => {
+			const waiter = { after, resolve, timer: setTimeout(() => (this.waiters.delete(waiter), resolve(null)), timeout) };
+			this.waiters.add(waiter);
+		});
+	}
+
+	/** Stops drawing, closes the page's connections and the server. */
+	async close() {
+		if (this.closed) return;
+		this.closed = true;
+		this.touch();
+		for (const response of this.clients) response.end();
+		this.clients.clear();
+		for (const waiter of this.waiters) clearTimeout(waiter.timer), waiter.resolve(null);
+		this.waiters.clear();
+		this.scene.viewers = this.scene.viewers.filter((viewer) => viewer !== this);
+		this.server.closeAllConnections?.();
+		await new Promise((resolve) => this.server.close(() => resolve()));
+		await this.done;
+	}
+
+	async #settle() {
+		// while the program is still queueing writes, wait for a 30 ms pause (at most 0.2 s)
+		const deadline = Date.now() + 200;
+		while (this.scene.queue.length && !this.closed) {
+			const now = Date.now();
+			const quiet = now - this.scene.lastWrite;
+			if (quiet >= 30 || now >= deadline) return;
+			await sleep(Math.min(30 - quiet, deadline - now));
+		}
+	}
+
+	async #aim() {
+		const scene = this.scene;
+		const reply = await scene.call({ op: "render", view: { width: this.width, height: this.height }, stream: this.stream, out: { none: true } }, { quietWrites: true });
+		const { hits } = await scene.call({ op: "pick", points: [[Math.floor(this.width / 2), Math.floor(this.height / 2)]], stream: this.stream }, { quietWrites: true });
+		if (!this.controls) {
+			this.controls = OrbitControls.fromCFrame(reply.camera.components, reply.camera.fov ?? 70, hits[0]?.distance, { height: this.height });
+			this.home = [this.controls.eye, this.controls.target];
+		}
+	}
+
+	async #run() {
+		while (!this.closed) {
+			if (!this.dirty) {
+				await new Promise((resolve) => (this.wake = resolve));
+				continue;
+			}
+			this.dirty = false;
+			await this.#settle();
+			if (this.closed) break;
+			const started = performance.now();
+			let reply, camera, gliding, size;
+			try {
+				if (!this.controls) await this.#aim();
+				this.controls.height = this.height;
+				gliding = this.controls.enableDamping ? this.controls.update() : false;
+				camera = this.controls.camera();
+				size = [this.width, this.height];
+				reply = await this.scene.call({ op: "render", view: { width: size[0], height: size[1] }, camera, stream: this.stream, out: { base64: true } }, { quietWrites: true });
+			} catch (error) {
+				this.error = String(error.message ?? error);
+				this.#publish(null);
+				if (this.scene.closed) break;
+				await sleep(250);
+				continue;
+			}
+			this.error = null;
+			this.#publish(reply, camera, performance.now() - started, size);
+			if (gliding || (this.controls.enableDamping && this.controls.moving)) this.dirty = true;
+			if (this.maxFps) {
+				const left = 1000 / this.maxFps - (performance.now() - started);
+				if (left > 0) await sleep(left);
+			}
+		}
+	}
+
+	#publish(reply, camera, ms, size) {
+		const previous = this.frame ?? {};
+		let frame;
+		if (!reply) {
+			// an error: the last picture stays, the page shows the error
+			frame = { png: null, ms: null, r_object_ms: null, fps: 0, width: this.width, height: this.height, time: null, camera: null, ...previous, gen: (previous.gen ?? 0) + 1, error: this.error };
+		} else {
+			this.frames += 1;
+			const now = performance.now();
+			this.times = [...this.times.filter((moment) => now - moment <= 1000), now];
+			const span = (this.times.at(-1) - this.times[0]) / 1000;
+			frame = { gen: (previous.gen ?? 0) + 1, png: reply.data, ms: Math.round(ms * 100) / 100, r_object_ms: reply.stats?.ms?.total ?? null, fps: span > 0 ? Math.round(((this.times.length - 1) / span) * 10) / 10 : 0, width: size[0], height: size[1], time: reply.time ?? null, camera, error: null };
+		}
+		this.frame = frame;
+		const line = `data: ${JSON.stringify(frame)}\n\n`;
+		for (const response of this.clients) response.write(line);
+		for (const waiter of [...this.waiters]) {
+			if (frame.gen > waiter.after) {
+				clearTimeout(waiter.timer);
+				this.waiters.delete(waiter);
+				waiter.resolve(frame);
+			}
+		}
+	}
+
+	#input(events) {
+		const controls = this.controls;
+		for (const event of events.slice(0, 64)) {
+			if (!event || typeof event !== "object") continue;
+			if (event.type === "resize") {
+				if (this.follow) {
+					this.width = Math.round(pageNumber(event.width, 16, 4096)) || this.width;
+					this.height = Math.round(pageNumber(event.height, 16, 4096)) || this.height;
+					if (controls) controls.height = this.height;
+				}
+			} else if (!controls) continue;
+			else if (event.type === "rotate") controls.drag(pageNumber(event.dx), pageNumber(event.dy));
+			else if (event.type === "pan") controls.pan(pageNumber(event.dx), pageNumber(event.dy));
+			else if (event.type === "zoom") {
+				const factor = pageNumber(event.factor, 1e-3, 1e3);
+				if (factor > 0) controls.zoom(factor);
+			} else if (event.type === "reset" && this.home) controls.set(...this.home);
+		}
+		this.touch();
+		return controls ? controls.camera() : null;
+	}
+
+	async #pick(x, y) {
+		if (!this.frames) return { hit: null, error: "no frame yet" };
+		try {
+			const { hits } = await this.scene.call({ op: "pick", points: [[x, y]], stream: this.stream }, { quietWrites: true });
+			return { hit: hits[0], x, y };
+		} catch (error) {
+			return { hit: null, error: String(error.message ?? error) };
+		}
+	}
+
+	#handle(request, response) {
+		const send = (status, body, type) => {
+			response.writeHead(status, { "Content-Type": type, "Content-Length": Buffer.byteLength(body), "Cache-Control": "no-store" });
+			response.end(body);
+		};
+		const json = (value, status = 200) => send(status, JSON.stringify(value), "application/json");
+		// a page on another site cannot drive the view through a name that points here (DNS rebinding)
+		const host = (request.headers.host ?? "").replace(/:\d+$/, "");
+		if (host !== "127.0.0.1" && host !== "localhost") return send(403, "forbidden", "text/plain");
+		const route = (request.url ?? "/").split("?")[0];
+		if (request.method === "GET") {
+			if (route === "/") return send(200, VIEWER_PAGE, "text/html; charset=utf-8");
+			if (route === "/events") {
+				response.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-store" });
+				if (this.frame) response.write(`data: ${JSON.stringify(this.frame)}\n\n`);
+				this.clients.add(response);
+				const ping = setInterval(() => response.write(": ping\n\n"), 15000);
+				request.on("close", () => (clearInterval(ping), this.clients.delete(response)));
+				return;
+			}
+			if (route === "/frame.png") {
+				const png = this.png();
+				if (!png) return send(404, "no frame yet", "text/plain");
+				response.writeHead(200, { "Content-Type": "image/png", "Content-Length": png.length, "Cache-Control": "no-store" });
+				return response.end(png);
+			}
+			if (route === "/state") {
+				const { png, ...rest } = this.frame ?? {};
+				return json({ ...rest, url: this.url, frames: this.frames });
+			}
+			return send(404, "not found", "text/plain");
+		}
+		if (request.method !== "POST") return send(405, "method not allowed", "text/plain");
+		const chunks = [];
+		let size = 0;
+		request.on("data", (chunk) => {
+			size += chunk.length;
+			if (size <= 65536) chunks.push(chunk);
+		});
+		request.on("end", async () => {
+			if (size > 65536) return send(413, "too large", "text/plain");
+			let body;
+			try {
+				body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+			} catch {
+				return json({ error: "not JSON" }, 400);
+			}
+			if (!body || typeof body !== "object" || Array.isArray(body)) return json({ error: "not a JSON object" }, 400);
+			if (route === "/input") return json({ camera: this.#input(Array.isArray(body.events) ? body.events : [body]) });
+			if (route === "/pick") return json(await this.#pick(Math.floor(pageNumber(body.x, 0, 8192)), Math.floor(pageNumber(body.y, 0, 8192))));
+			send(404, "not found", "text/plain");
+		});
+	}
+}
+
+function sleep(ms) {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// the viewer's page: self-contained (no CDN), the same in the Python client (r_object_scene.py)
+const VIEWER_PAGE = String.raw`<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>r-object scene</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+html,body{margin:0;height:100%;overflow:hidden;background:#1d1f21;color:#e8e8e8;font:12px/1.45 system-ui,sans-serif}
+#frame{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;cursor:grab;touch-action:none;user-select:none;-webkit-user-drag:none}
+#frame.dragging{cursor:grabbing}
+.box{position:absolute;padding:4px 8px;border-radius:4px;background:rgba(0,0,0,.55);white-space:pre;pointer-events:none}
+#stats{top:8px;left:8px;font-variant-numeric:tabular-nums}
+#pick{left:8px;bottom:8px;display:none}
+#help{right:8px;bottom:8px;opacity:.75}
+.error{color:#ff8a80}
+</style></head><body>
+<img id="frame" alt="" draggable="false">
+<div id="stats" class="box">waiting for the first frame</div>
+<div id="pick" class="box"></div>
+<div id="help" class="box">drag: orbit · right/shift-drag: pan · wheel: zoom · double-click: pick · R: reset</div>
+<script>
+"use strict";
+const img = document.getElementById("frame"), statsBox = document.getElementById("stats"), pickBox = document.getElementById("pick");
+let meta = null, lastAt = 0;
+function show() {
+	if (!meta) return;
+	const idle = performance.now() - lastAt > 1000;
+	const rObject = meta.r_object_ms != null ? " (r-object " + meta.r_object_ms.toFixed(1) + " ms)" : "";
+	let text = meta.width + " \u00d7 " + meta.height + "  frame " + (meta.ms != null ? meta.ms.toFixed(1) : "-") + " ms" + rObject + "\n" + (idle ? "idle" : meta.fps.toFixed(0) + " fps");
+	if (meta.time != null) text += "  t " + meta.time.toFixed(2) + " s";
+	statsBox.textContent = text;
+	if (meta.error) {
+		const line = document.createElement("div");
+		line.className = "error";
+		line.textContent = meta.error;
+		statsBox.appendChild(line);
+	}
+}
+setInterval(show, 500);
+const events = new EventSource("events");
+events.onmessage = (event) => {
+	const frame = JSON.parse(event.data);
+	if (frame.png && (!meta || frame.png !== meta.png)) img.src = "data:image/png;base64," + frame.png;
+	meta = frame;
+	lastAt = performance.now();
+	show();
+};
+// where the picture is drawn in the element (object-fit: contain), and its scale from render pixels to CSS pixels
+function geometry() {
+	const box = img.getBoundingClientRect();
+	const width = (meta && meta.width) || img.naturalWidth || box.width, height = (meta && meta.height) || img.naturalHeight || box.height;
+	const scale = Math.min(box.width / width, box.height / height) || 1;
+	return { scale, left: box.left + (box.width - width * scale) / 2, top: box.top + (box.height - height * scale) / 2, width, height };
+}
+// input is gathered and sent one request at a time, so a fast drag never piles up requests
+const gathered = { rotate: [0, 0], pan: [0, 0], zoom: 1, resize: null, reset: false };
+let sending = false;
+function send() {
+	if (sending) return;
+	const list = [];
+	if (gathered.resize) { list.push(Object.assign({ type: "resize" }, gathered.resize)); gathered.resize = null; }
+	if (gathered.reset) { list.push({ type: "reset" }); gathered.reset = false; }
+	for (const kind of ["rotate", "pan"]) {
+		const [dx, dy] = gathered[kind];
+		if (dx || dy) list.push({ type: kind, dx, dy });
+		gathered[kind] = [0, 0];
+	}
+	if (gathered.zoom !== 1) { list.push({ type: "zoom", factor: gathered.zoom }); gathered.zoom = 1; }
+	if (!list.length) return;
+	sending = true;
+	fetch("input", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ events: list }) }).catch(() => {}).finally(() => { sending = false; send(); });
+}
+let drag = null;
+img.addEventListener("pointerdown", (event) => {
+	const pan = event.button === 1 || event.button === 2 || event.shiftKey || event.ctrlKey || event.metaKey;
+	drag = { kind: pan ? "pan" : "rotate", x: event.clientX, y: event.clientY };
+	img.setPointerCapture(event.pointerId);
+	img.classList.add("dragging");
+	event.preventDefault();
+});
+img.addEventListener("pointermove", (event) => {
+	if (!drag) return;
+	const { scale } = geometry();
+	gathered[drag.kind][0] += (event.clientX - drag.x) / scale;
+	gathered[drag.kind][1] += (event.clientY - drag.y) / scale;
+	drag.x = event.clientX;
+	drag.y = event.clientY;
+	send();
+});
+function release() { drag = null; img.classList.remove("dragging"); }
+img.addEventListener("pointerup", release);
+img.addEventListener("pointercancel", release);
+img.addEventListener("contextmenu", (event) => event.preventDefault());
+img.addEventListener("wheel", (event) => {
+	event.preventDefault();
+	const lines = event.deltaMode === 1 ? 33 : event.deltaMode === 2 ? 400 : 1;
+	// up (deltaY < 0) comes closer: a factor over 1
+	gathered.zoom *= Math.pow(0.95, (event.deltaY * lines) / 100);
+	send();
+}, { passive: false });
+img.addEventListener("dblclick", (event) => {
+	const g = geometry();
+	const x = Math.floor((event.clientX - g.left) / g.scale), y = Math.floor((event.clientY - g.top) / g.scale);
+	if (x < 0 || y < 0 || x >= g.width || y >= g.height) return;
+	fetch("pick", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ x, y }) }).then((reply) => reply.json()).then((reply) => {
+		const hit = reply.hit;
+		pickBox.style.display = "block";
+		pickBox.textContent = reply.error ? reply.error : hit ? hit.name + "  " + hit["class"] + "  ref " + hit.ref + "\n" + (hit.path || "") + (hit.distance != null ? "\n" + hit.distance.toFixed(2) + " studs away" : "") : "sky (" + x + ", " + y + ")";
+	}).catch(() => {});
+});
+window.addEventListener("keydown", (event) => { if (event.key === "r" || event.key === "R") { gathered.reset = true; send(); } });
+let resizeTimer = 0;
+function resized() {
+	gathered.resize = { width: Math.round(window.innerWidth), height: Math.round(window.innerHeight) };
+	send();
+}
+window.addEventListener("resize", () => { clearTimeout(resizeTimer); resizeTimer = setTimeout(resized, 150); });
+resized();
+</script>
+</body></html>
+`;

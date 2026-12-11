@@ -14,11 +14,13 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import r_object_scene
-from r_object_scene import CFrame, Color3, Enum, Instance, RObjectError, Scene, TweenInfo, Vector3
+from r_object_scene import CFrame, Color3, Enum, Instance, OrbitControls, RObjectError, Scene, TweenInfo, Vector3
 
 
 class FakeRObject:
@@ -331,8 +333,225 @@ class ValueTests(unittest.TestCase):
 		self.assertEqual(r_object_scene.decode({"CFrame": CFrame.new(1, 2, 3)._json()["CFrame"]}, None), CFrame.new(1, 2, 3))
 
 
+class OrbitControlsTests(unittest.TestCase):
+	def close(self, a, b, places=6):
+		for x, y in zip(a, b):
+			self.assertAlmostEqual(x, y, places=places)
+
+	def test_rotating_moves_the_eye_round_the_target(self):
+		controls = OrbitControls(eye=(0, 0, 10), target=(0, 0, 0))
+		# a quarter turn as a drag to the right: the eye goes from +Z to -X (three.js: azimuth - angle)
+		self.assertTrue(controls.rotate(math.pi / 2, 0))
+		self.close(controls.eye, (-10, 0, 0))
+		self.assertAlmostEqual(math.degrees(controls.azimuth), -90)
+		# 45 degrees as a drag down: the eye rises, the distance kept
+		controls = OrbitControls(eye=(0, 1, 10), target=(0, 1, 0))
+		controls.rotate(0, math.pi / 4)
+		self.close(controls.eye, (0, 1 + 10 / math.sqrt(2), 10 / math.sqrt(2)))
+		self.assertAlmostEqual(controls.distance, 10)
+		# a drag the viewport's height long is a full turn
+		controls = OrbitControls(eye=(3, 4, 5), height=480)
+		controls.drag(480, 0)
+		self.close(controls.eye, (3, 4, 5))
+
+	def test_limits(self):
+		controls = OrbitControls(eye=(0, 0, 10), max_polar_angle=math.pi / 2, min_distance=2, max_distance=20)
+		controls.rotate(0, -math.pi)  # dragged far up: stops level with the target
+		self.assertAlmostEqual(controls.polar, math.pi / 2)
+		controls.rotate(0, math.pi)  # dragged far down: straight above, never over the top
+		self.assertAlmostEqual(controls.polar, OrbitControls.EPS)
+		controls.zoom(100)
+		self.assertAlmostEqual(controls.distance, 2)
+		controls.zoom(0.01)
+		self.assertAlmostEqual(controls.distance, 20)
+		controls = OrbitControls(eye=(0, 0, 10), min_azimuth_angle=-math.pi / 4, max_azimuth_angle=math.pi / 4)
+		controls.rotate(math.pi, 0)
+		self.assertAlmostEqual(controls.azimuth, -math.pi / 4)
+
+	def test_zoom_and_pan(self):
+		controls = OrbitControls(eye=(0, 0, 10), target=(0, 0, 0), fov=90, height=100)
+		controls.zoom(2)
+		self.close(controls.eye, (0, 0, 5))
+		# fov 90 at distance 5: the viewport is 10 studs tall, 0.1 a pixel; a drag right slides the view left
+		controls.pan(10, 0)
+		self.close(controls.target, (-1, 0, 0))
+		self.close(controls.eye, (-1, 0, 5))
+		controls.pan(0, 10)  # a drag down moves the target up
+		self.close(controls.target, (-1, 1, 0))
+		self.assertEqual(controls.camera(), {"mode": "lookAt", "eye": list(controls.eye), "target": list(controls.target), "fov": 90.0})
+
+	def test_damping_glides_to_the_same_place(self):
+		controls = OrbitControls(eye=(0, 0, 10), enable_damping=True, damping_factor=0.25)
+		self.assertFalse(controls.rotate(math.pi / 2, 0))  # only gathered
+		self.close(controls.eye, (0, 0, 10))
+		steps = 0
+		# once a frame while movement is left (update() says whether the camera moved more than a hair)
+		while controls.moving:
+			controls.update()
+			steps += 1
+			self.assertLess(steps, 500)
+		self.assertGreater(steps, 5)
+		self.close(controls.eye, (-10, 0, 0), places=4)
+		self.assertFalse(controls.update())
+
+	def test_from_a_camera_cframe(self):
+		frame = CFrame.lookAt(Vector3.new(8, 6, 10), Vector3.new(0, 1, 0))
+		controls = OrbitControls.from_cframe(frame.GetComponents(), 50, distance=(Vector3.new(8, 6, 10) - Vector3.new(0, 1, 0)).Magnitude)
+		self.close(controls.eye, (8, 6, 10))
+		self.close(controls.target, (0, 1, 0))
+		self.assertEqual(controls.fov, 50)
+		# no distance: where the view meets the ground
+		self.close(OrbitControls.from_cframe(CFrame.lookAt(Vector3.new(0, 10, 10), Vector3.new(0, 0, 0)).GetComponents()).target, (0, 0, 0))
+
+
+def http(url, body=None, host=None):
+	"""A GET (or a POST of `body` as JSON) to the viewer: (status, bytes)."""
+	request = urllib.request.Request(url, data=None if body is None else json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+	if host:
+		request.add_header("Host", host)
+	try:
+		with urllib.request.urlopen(request, timeout=20) as reply:
+			return reply.status, reply.read()
+	except urllib.error.HTTPError as error:
+		return error.code, error.read()
+
+
+class ViewerTests(unittest.TestCase):
+	"""The live viewer against a fake r-object: frames on input and on changes, pick, the page and its events."""
+
+	def answer(self, request):
+		if request["op"] == "render":
+			self.renders.append(request)
+			eye, target = (request["camera"]["eye"], request["camera"]["target"]) if "camera" in request else ([0, 5, 10], [0, 0, 0])
+			return {"data": base64.b64encode(json.dumps(request.get("camera")).encode()).decode(), "format": "png", "width": request["view"]["width"], "height": request["view"]["height"], "camera": {"mode": "cFrame", "components": list(CFrame.lookAt(Vector3.new(*eye), Vector3.new(*target)).GetComponents()), "fov": 70}, "stats": {"ms": {"total": 1.5}}}
+		if request["op"] == "pick":
+			return {"hits": [{"ref": "i1", "name": "Ball", "class": "Part", "path": "Workspace.Ball", "position": [0, 0, 0], "distance": math.sqrt(125)}]}
+		if request["op"] == "batch" and self.fail_batch:
+			return RObjectError("unknown_property", 'Part has no property "Colour"', hint="Color", index=0)
+		return {}
+
+	def setUp(self):
+		self.renders = []
+		self.fail_batch = False
+		self.game, self.fake = opened(self.answer)
+		self.viewer = self.game.view(open_browser=False, width=64, height=48)
+		self.first = self.viewer.wait_frame(0)
+
+	def tearDown(self):
+		self.game.close()
+
+	def test_the_first_frame_is_aimed_at_what_the_current_camera_looks_at(self):
+		self.assertIsNotNone(self.first)
+		# aimed: a frame without a camera (the CurrentCamera's view), a pick at its centre for the target's distance
+		self.assertNotIn("camera", self.renders[0])
+		self.assertEqual(self.renders[0]["out"], {"none": True})
+		self.assertEqual(self.renders[1]["stream"], self.viewer.stream)
+		self.close(self.viewer.controls.eye, (0, 5, 10))
+		self.close(self.viewer.controls.target, (0, 0, 0))
+		self.assertEqual((self.first["width"], self.first["height"], self.first["r_object_ms"]), (64, 48, 1.5))
+
+	def close(self, a, b):
+		for x, y in zip(a, b):
+			self.assertAlmostEqual(x, y, places=4)
+
+	def test_a_drag_turns_the_camera_and_draws_a_frame(self):
+		status, body = http(self.viewer.url + "input", {"events": [{"type": "rotate", "dx": 12, "dy": 0}, {"type": "zoom", "factor": 2}]})
+		self.assertEqual(status, 200)
+		frame = self.viewer.wait_frame(self.first["gen"])
+		self.assertNotEqual(frame["camera"]["eye"], self.first["camera"]["eye"])
+		self.assertAlmostEqual(self.viewer.controls.distance, math.sqrt(125) / 2, places=4)
+		self.assertEqual(json.loads(body)["camera"], frame["camera"])
+		# the frame's PNG is r-object's (the fake's: its camera)
+		self.assertEqual(json.loads(self.viewer.png()), frame["camera"])
+		status, _ = http(self.viewer.url + "input", {"events": [{"type": "reset"}]})
+		self.close(self.viewer.wait_frame(frame["gen"])["camera"]["eye"], (0, 5, 10))
+
+	def test_a_change_in_the_scene_draws_a_frame_with_the_writes_sent_first(self):
+		ball = Instance.new("Part", self.game.Workspace, Name="Ball")
+		frame = self.viewer.wait_frame(self.first["gen"])
+		self.assertIsNotNone(frame)
+		ops = self.fake.ops()
+		self.assertEqual(ops[-2:], ["batch", "render"])
+		ball.Position = Vector3.new(1, 2, 3)
+		self.assertIsNotNone(self.viewer.wait_frame(frame["gen"]))
+		self.assertEqual(self.fake.sent[-2]["ops"][0]["props"], {"Position": {"Vector3": [1.0, 2.0, 3.0]}})
+		# a read changes nothing: no frame after it
+		count = self.viewer.frames
+		self.game.stats()
+		self.assertIsNone(self.viewer.wait_frame(timeout=0.3))
+		self.assertEqual(self.viewer.frames, count)
+
+	def test_a_write_that_fails_in_a_frame_is_raised_at_the_next_call(self):
+		self.fail_batch = True
+		self.game.Workspace.Colour = Color3.new(1, 0, 0)
+		self.assertIsNotNone(self.viewer.wait_frame(self.first["gen"]))
+		with self.assertRaises(RObjectError) as caught:
+			self.game.stats()
+		self.assertEqual(caught.exception.hint, "Color")
+		self.fail_batch = False
+		self.game.stats()
+
+	def test_pick_the_page_events_and_the_host_check(self):
+		status, body = http(self.viewer.url + "pick", {"x": 32, "y": 24})
+		self.assertEqual(status, 200)
+		self.assertEqual(json.loads(body)["hit"]["name"], "Ball")
+		self.assertEqual(self.fake.sent[-1]["points"], [[32, 24]])
+		self.assertEqual(self.fake.sent[-1]["stream"], self.viewer.stream)
+		status, page = http(self.viewer.url)
+		self.assertEqual(status, 200)
+		self.assertIn(b"EventSource", page)
+		self.assertNotIn(b"<script src", page)
+		status, png = http(self.viewer.url + "frame.png")
+		self.assertEqual((status, png), (200, self.viewer.png()))
+		status, state = http(self.viewer.url + "state")
+		self.assertEqual(json.loads(state)["gen"], self.viewer.frame["gen"])
+		self.assertEqual(http(self.viewer.url + "state", host="evil.example:80")[0], 403)
+		with urllib.request.urlopen(self.viewer.url + "events", timeout=20) as events:
+			line = events.readline()
+			self.assertTrue(line.startswith(b"data: "), line)
+			self.assertEqual(json.loads(line[6:])["gen"], self.viewer.frame["gen"])
+
+	def test_the_window_size_is_followed_unless_fixed(self):
+		http(self.viewer.url + "input", {"events": [{"type": "resize", "width": 300, "height": 200}]})
+		self.assertEqual(self.viewer.wait_frame(self.first["gen"])["width"], 64)
+		follow = self.game.view(open_browser=False)
+		# the generation before the input: the viewer draws on a thread of its own, so the resized frame can be out
+		# before the reply to the input is read
+		before = follow.wait_frame(0)["gen"]
+		http(follow.url + "input", {"events": [{"type": "resize", "width": 300, "height": 200}]})
+		frame = follow.wait_frame(before)
+		self.assertIsNotNone(frame, "no frame after the resize")
+		self.assertEqual((frame["width"], frame["height"]), (300, 200))
+		self.assertEqual(follow.controls.height, 200)
+		follow.close()
+		self.assertNotIn(follow, self.game._viewers)
+
+
 @unittest.skipUnless(r_object_scene.find_r_object() and os.path.isfile(r_object_scene.find_r_object() or ""), "no r-object binary (set R_OBJECT_BIN)")
 class RObjectTests(unittest.TestCase):
+	def test_a_live_view_orbits_picks_and_follows_changes(self):
+		with Scene.open(offline=True) as game:
+			Instance.new("Part", game.Workspace, Name="Floor", Size=Vector3.new(20, 1, 20), Position=Vector3.new(0, -0.5, 0), Color=Color3.fromRGB(90, 90, 90))
+			ball = Instance.new("Part", game.Workspace, Name="Ball", Shape=Enum.PartType.Ball, Size=Vector3.new(4, 4, 4), Position=Vector3.new(0, 2, 0), Color=Color3.fromRGB(230, 60, 50))
+			game.camera.lookAt(Vector3.new(0, 6, 14), Vector3.new(0, 2, 0))
+			with game.view(open_browser=False, width=160, height=120) as viewer:
+				first = viewer.wait_frame(0)
+				self.assertIsNone(first["error"])
+				self.assertEqual(base64.b64decode(first["png"])[:8], b"\x89PNG\r\n\x1a\n")
+				# aimed at the ball under the centre
+				self.assertAlmostEqual(viewer.controls.distance, (Vector3.new(0, 6, 14) - Vector3.new(0, 2, 0)).Magnitude - 2, delta=0.3)
+				status, _ = http(viewer.url + "input", {"events": [{"type": "rotate", "dx": 40, "dy": 0}]})
+				turned = viewer.wait_frame(first["gen"])
+				self.assertNotEqual(turned["png"], first["png"])
+				self.assertNotEqual(turned["camera"]["eye"], first["camera"]["eye"])
+				status, body = http(viewer.url + "pick", {"x": 80, "y": 60})
+				self.assertEqual(json.loads(body)["hit"]["name"], "Ball")
+				ball.Position = Vector3.new(30, 2, 0)
+				moved = viewer.wait_frame(turned["gen"])
+				self.assertNotEqual(moved["png"], turned["png"])
+				self.assertEqual(json.loads(http(viewer.url + "pick", {"x": 80, "y": 60})[1])["hit"]["name"], "Floor")
+
+
 	def test_a_scene_draws_and_picks(self):
 		with tempfile.TemporaryDirectory() as folder, Scene.open(offline=True) as game:
 			Instance.new("Part", game.Workspace, Name="Floor", Size=Vector3.new(20, 1, 20), Color=Color3.fromRGB(90, 90, 90))
