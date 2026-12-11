@@ -4,13 +4,18 @@
 //!
 //! What an edit stores is what a file stores ([`super::value`]), so the document saved and read back draws the same
 //! scene. A destroyed instance is moved under a parked Folder at the root, outside what is drawn or saved, as a live
-//! scene's despawned parts are: the kept walk takes it out as a reparent.
+//! scene's despawned parts are: the kept walk takes it out as a reparent. An instance whose Parent is set to nil goes
+//! under a Folder of its own beside it, so it stays when the destroyed ones are let go of, and can be put back.
+//!
+//! Relative local content (`file://textures/brick.png`) is drawn from the working directory, as `r-object render` draws a
+//! file's: the stored value names the absolute path. A save writes the value as it was given, so no local path ends up
+//! in the file.
 //!
 //! `R_OBJECT_SCENE_KEPT=0` extracts every frame's scene anew ([`super::extract::extract`]); `R_OBJECT_SCENE_CHECK=1` keeps the
 //! walk and compares its scene with a fresh extraction each frame, saying on stderr where they differ.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use rbx_dom_weak::types::{Ref, Variant};
@@ -66,6 +71,9 @@ const PARKED_LIMIT: usize = 10_000;
 /// The name of the Folder destroyed instances are parked under.
 const PARKED: &str = "~parked";
 
+/// The name of the Folder instances whose Parent is nil wait under.
+const NIL: &str = "~nil";
+
 /// How a frame's scene is made: the kept walk, a fresh extraction, or both compared (module docs).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -95,8 +103,13 @@ pub struct Editor {
 	pending: Changes,
 	/// The walk must be made anew (a change it does not follow: a load, an instance put in or out of the Lighting)
 	anew: bool,
+	/// Destroyed instances
 	parked: Ref,
 	parked_count: usize,
+	/// Instances whose Parent is nil
+	nil: Ref,
+	/// The values as given of the properties whose stored value had a relative local path resolved (module docs)
+	given: HashMap<Ref, HashMap<Ustr, Variant>>,
 	generation: u64,
 	/// The generation the scene was last brought to
 	framed: Option<u64>,
@@ -137,14 +150,11 @@ impl Editor {
 
 	fn with(mut document: Document, kind: Kind) -> Self {
 		document.play = false;
-		if document.relative_to.is_none()
-			&& let Ok(folder) = std::env::current_dir()
-		{
-			// relative local content read from the working directory, as `r-object render` reads a file's
-			document.read_relative_to(&folder);
-		}
+		// relative local content read from the working directory, as `r-object render` reads a file's
+		let folder = document.relative_to.take().or_else(|| std::env::current_dir().ok());
 		let root = document.dom.root_ref();
 		let parked = document.dom.insert(root, InstanceBuilder::new("Folder").with_name(PARKED));
+		let nil = document.dom.insert(root, InstanceBuilder::new("Folder").with_name(NIL));
 		let mut editor = Self {
 			document,
 			kind,
@@ -154,6 +164,8 @@ impl Editor {
 			anew: true,
 			parked,
 			parked_count: 0,
+			nil,
+			given: HashMap::new(),
 			generation: 0,
 			framed: None,
 			mode: mode(),
@@ -161,15 +173,65 @@ impl Editor {
 			remade: false,
 			warnings: Vec::new(),
 		};
+		if let Some(folder) = folder {
+			editor.read_relative_to(&folder, None);
+		}
 		editor.refresh();
 		editor
+	}
+
+	/// Reads the relative local content of `under`'s instances and their descendants (`None`: the whole document) from
+	/// `folder`, keeping each value as it was given (module docs).
+	fn read_relative_to(&mut self, folder: &Path, under: Option<&[Ref]>) {
+		let folder: PathBuf = std::path::absolute(folder).unwrap_or_else(|_| folder.to_path_buf());
+		let dom = &mut self.document.dom;
+		let referents: Vec<Ref> = match under {
+			None => dom.descendants().map(|instance| instance.referent()).collect(),
+			Some(tops) => tops.iter().flat_map(|&top| dom.descendants_of(top).map(|instance| instance.referent()).collect::<Vec<_>>()).collect(),
+		};
+		for referent in referents {
+			let Some(instance) = dom.get_by_ref_mut(referent) else {
+				continue;
+			};
+			for (name, value) in instance.properties.iter_mut() {
+				if let Some(resolved) = super::load::local_variant(value, &folder) {
+					let given = std::mem::replace(value, resolved);
+					self.given.entry(referent).or_default().insert(*name, given);
+				}
+			}
+		}
+		self.document.relative_to = Some(folder);
+	}
+
+	/// The value of `referent`'s `name` as it was given, where the stored one had a relative local path resolved.
+	pub fn given(&self, referent: Ref, name: Ustr) -> Option<&Variant> {
+		self.given.get(&referent)?.get(&name)
+	}
+
+	/// The walk is made anew at the next frame (after a failure left what it keeps in doubt).
+	pub fn rebuild(&mut self) {
+		self.walk = None;
+		self.fresh = None;
+		self.pending = Changes::default();
+		self.framed = None;
+		self.anew = true;
+	}
+
+	/// Whether `referent` is one of the Folders that hold destroyed instances and those whose Parent is nil.
+	pub fn is_holder(&self, referent: Ref) -> bool {
+		referent == self.parked || referent == self.nil
+	}
+
+	/// The Folder destroyed instances are under.
+	pub fn graveyard(&self) -> Ref {
+		self.parked
 	}
 
 	pub fn kind(&self) -> Kind {
 		self.kind
 	}
 
-	/// The document, the parked Folder among its root's children ([`Editor::is_parked`]).
+	/// The document, the parked and nil Folders among its root's children ([`Editor::is_parked`]).
 	pub fn document(&self) -> &Document {
 		&self.document
 	}
@@ -179,12 +241,12 @@ impl Editor {
 		self.generation
 	}
 
-	/// Whether `referent` is destroyed (parked) or out of the world (under nothing).
+	/// Whether `referent` is destroyed (parked) or out of the world (its Parent, or an ancestor's, is nil).
 	pub fn is_parked(&self, referent: Ref) -> bool {
 		let dom = &self.document.dom;
 		let mut current = referent;
 		loop {
-			if current == self.parked {
+			if self.is_holder(current) {
 				return true;
 			}
 			if current == dom.root_ref() {
@@ -203,11 +265,29 @@ impl Editor {
 		dom.root().children().iter().copied().find(|&child| dom.get_by_ref(child).is_some_and(|instance| instance.class == class))
 	}
 
-	/// The Workspace's CurrentCamera, when it is one.
+	/// Whether `referent` was destroyed: it is gone, or under the parked Folder.
+	pub fn is_destroyed(&self, referent: Ref) -> bool {
+		let dom = &self.document.dom;
+		let mut current = referent;
+		loop {
+			if current == self.parked {
+				return true;
+			}
+			if current == dom.root_ref() {
+				return false;
+			}
+			match dom.get_by_ref(current) {
+				Some(instance) => current = instance.parent(),
+				None => return true,
+			}
+		}
+	}
+
+	/// The Workspace's CurrentCamera, when it is a Camera that was not destroyed.
 	pub fn current_camera(&self) -> Option<Ref> {
 		let workspace = self.document.dom.get_by_ref(self.service("Workspace")?)?;
 		match workspace.properties.get(&ustr("CurrentCamera")) {
-			Some(Variant::Ref(camera)) if camera.is_some() && self.document.dom.get_by_ref(*camera).is_some_and(|camera| camera.class == "Camera") => Some(*camera),
+			Some(Variant::Ref(camera)) if camera.is_some() && self.document.dom.get_by_ref(*camera).is_some_and(|camera| camera.class == "Camera") && !self.is_destroyed(*camera) => Some(*camera),
 			_ => None,
 		}
 	}
@@ -227,7 +307,7 @@ impl Editor {
 		}
 		let roots = match workspace {
 			Some(workspace) => dom.get_by_ref(workspace).map(|workspace| workspace.children().iter().copied().filter(|&child| dom.get_by_ref(child).is_some_and(|instance| !matches!(instance.class.as_str(), "Terrain" | "Camera"))).collect()).unwrap_or_default(),
-			None => root.children().iter().copied().filter(|&child| child != self.parked).collect(),
+			None => root.children().iter().copied().filter(|&child| !self.is_holder(child)).collect(),
 		};
 		self.document.is_place = workspace.is_some();
 		self.document.roots = roots;
@@ -255,7 +335,7 @@ impl Editor {
 	/// Workspace's Terrain (the Clouds), or is one of the root's children (a service).
 	fn environment(&self, referent: Ref) -> bool {
 		let dom = &self.document.dom;
-		if referent == self.parked {
+		if self.is_holder(referent) {
 			return false;
 		}
 		// a service (a model's top-level instances are its roots, which the walk meets)
@@ -264,7 +344,7 @@ impl Editor {
 		}
 		let mut current = referent;
 		while let Some(instance) = dom.get_by_ref(current) {
-			if current == dom.root_ref() || current == self.parked {
+			if current == dom.root_ref() || self.is_holder(current) {
 				return false;
 			}
 			if matches!(instance.class.as_str(), "Lighting" | "MaterialService" | "Terrain") {
@@ -312,7 +392,28 @@ impl Editor {
 
 	pub(crate) fn set_many(&mut self, referent: Ref, values: Vec<(Ustr, Variant)>, clear: &[Ustr]) -> Result<()> {
 		ensure!(self.document.dom.get_by_ref(referent).is_some(), "no such instance");
-		let values: Vec<(Ustr, Variant)> = values.into_iter().map(|(name, value)| (name, self.document.local_content(value))).collect();
+		let folder = self.document.relative_to.as_deref();
+		let given = self.given.entry(referent).or_default();
+		for name in clear {
+			given.remove(name);
+		}
+		// a relative local path drawn from the working directory, kept as given for a save (module docs)
+		let values: Vec<(Ustr, Variant)> = values
+			.into_iter()
+			.map(|(name, value)| match folder.and_then(|folder| super::load::local_variant(&value, folder)) {
+				Some(resolved) => {
+					given.insert(name, value);
+					(name, resolved)
+				}
+				None => {
+					given.remove(&name);
+					(name, value)
+				}
+			})
+			.collect();
+		if given.is_empty() {
+			self.given.remove(&referent);
+		}
 		let instance = self.document.dom.get_by_ref_mut(referent).expect("checked above");
 		for name in clear {
 			instance.properties.remove(name);
@@ -362,8 +463,8 @@ impl Editor {
 	/// Puts `referent` under `parent` (last among its children); `Ref::none()` takes it out of the world, as Roblox's
 	/// `Parent = nil` does, until it is put back. An instance cannot go under itself or its descendants.
 	pub fn set_parent(&mut self, referent: Ref, parent: Ref) -> Result<()> {
-		let parent = if parent.is_none() { self.parked } else { parent };
-		ensure!(referent != self.document.dom.root_ref() && referent != self.parked, "the root cannot be moved");
+		let parent = if parent.is_none() { self.nil } else { parent };
+		ensure!(referent != self.document.dom.root_ref() && !self.is_holder(referent), "the root cannot be moved");
 		let old = self.instance(referent)?.parent();
 		self.instance(parent).context("no parent instance")?;
 		let mut current = parent;
@@ -385,7 +486,7 @@ impl Editor {
 
 	/// Destroys an instance: it and its descendants leave the world for good (parked). Returns them all.
 	pub fn destroy(&mut self, referent: Ref) -> Result<Vec<Ref>> {
-		ensure!(referent != self.document.dom.root_ref() && referent != self.parked, "the root cannot be destroyed");
+		ensure!(referent != self.document.dom.root_ref() && !self.is_holder(referent), "the root cannot be destroyed");
 		self.instance(referent)?;
 		let gone: Vec<Ref> = self.document.dom.descendants_of(referent).map(|instance| instance.referent()).collect();
 		self.set_parent(referent, self.parked)?;
@@ -395,6 +496,8 @@ impl Editor {
 			let root = self.document.dom.root_ref();
 			self.parked = self.document.dom.insert(root, InstanceBuilder::new("Folder").with_name(PARKED));
 			self.parked_count = 0;
+			let dom = &self.document.dom;
+			self.given.retain(|referent, _| dom.get_by_ref(*referent).is_some());
 			self.refresh();
 			self.anew = true;
 		}
@@ -416,17 +519,21 @@ impl Editor {
 			let mades = self.document.dom.get_by_ref(made).map(|instance| instance.children().to_vec()).unwrap_or_default();
 			pairs.extend(originals.into_iter().zip(mades));
 		}
+		for (original, made) in &map {
+			if let Some(given) = self.given.get(original).cloned() {
+				self.given.insert(*made, given);
+			}
+		}
 		self.moved(copy, None, false, false);
 		Ok(map)
 	}
 
 	/// Puts a file's document in: under `parent` its top-level instances (a place's Workspace children), or with
 	/// `replace` in place of the whole scene. Returns the instances put in. The walk is made anew.
+	/// Its relative local content is read from the folder the scene's is ([`Editor::given`]).
 	pub fn load(&mut self, mut fragment: Document, parent: Ref, replace: bool) -> Result<Vec<Ref>> {
-		if let Some(folder) = self.document.relative_to.clone() {
-			fragment.read_relative_to(&folder);
-		}
 		if replace {
+			fragment.relative_to = self.document.relative_to.clone();
 			let tops = fragment.roots.clone();
 			let generation = self.generation;
 			*self = Self::from_document(fragment);
@@ -437,6 +544,9 @@ impl Editor {
 		let tops = if fragment.is_place { fragment.roots.clone() } else { fragment.dom.root().children().to_vec() };
 		for &top in &tops {
 			fragment.dom.transfer(top, &mut self.document.dom, parent);
+		}
+		if let Some(folder) = self.document.relative_to.clone() {
+			self.read_relative_to(&folder, Some(&tops));
 		}
 		self.document.notes.append(&mut fragment.notes);
 		self.refresh();
@@ -490,9 +600,9 @@ impl Editor {
 		std::mem::take(&mut self.warnings)
 	}
 
-	/// The instances a save of the whole scene writes: the root's children, the parked Folder left out.
+	/// The instances a save of the whole scene writes: the root's children, the parked and nil Folders left out.
 	pub fn top_level(&self) -> Vec<Ref> {
-		self.document.dom.root().children().iter().copied().filter(|&child| child != self.parked).collect()
+		self.document.dom.root().children().iter().copied().filter(|&child| !self.is_holder(child)).collect()
 	}
 
 	/// Writes `refs` (none: the whole scene, [`Editor::top_level`]) as a file of `format`.
@@ -502,11 +612,27 @@ impl Editor {
 			ensure!(self.document.dom.get_by_ref(referent).is_some() && !self.is_parked(referent), "cannot save an instance that was destroyed");
 			ensure!(referent != self.document.dom.root_ref(), "save the whole scene by naming no instance");
 		}
+		// relative local content written as it was given, not as the absolute path it is drawn from (module docs)
+		let restored;
+		let dom = if self.given.is_empty() {
+			&self.document.dom
+		} else {
+			let mut copy = self.document.copy();
+			for (referent, values) in &self.given {
+				if let Some(instance) = copy.dom.get_by_ref_mut(*referent) {
+					for (name, value) in values {
+						instance.properties.insert(*name, value.clone());
+					}
+				}
+			}
+			restored = copy;
+			&restored.dom
+		};
 		let mut bytes = Vec::new();
 		if format.is_xml() {
-			rbx_xml::to_writer(&mut bytes, &self.document.dom, &refs, rbx_xml::EncodeOptions::new().reflection_database(props::database())).map_err(|error| anyhow::anyhow!("writing XML: {error}"))?;
+			rbx_xml::to_writer(&mut bytes, dom, &refs, rbx_xml::EncodeOptions::new().reflection_database(props::database())).map_err(|error| anyhow::anyhow!("writing XML: {error}"))?;
 		} else {
-			rbx_binary::Serializer::new().reflection_database(props::database()).serialize(&mut bytes, &self.document.dom, &refs).map_err(|error| anyhow::anyhow!("writing the binary format: {error}"))?;
+			rbx_binary::Serializer::new().reflection_database(props::database()).serialize(&mut bytes, dom, &refs).map_err(|error| anyhow::anyhow!("writing the binary format: {error}"))?;
 		}
 		writer.write_all(&bytes)?;
 		Ok(())
@@ -758,6 +884,69 @@ mod tests {
 		editor.set_parent(model, workspace).unwrap();
 		check(&mut editor, "back");
 		assert_eq!(editor.frame().parts.len(), 1);
+	}
+
+	/// An instance whose Parent is nil is not destroyed: it outlasts the parked instances being let go of, and goes back.
+	#[test]
+	fn an_instance_out_of_the_world_outlasts_the_destroyed_ones() {
+		let mut editor = Editor::new(Kind::Place, true, false);
+		let workspace = editor.service("Workspace").unwrap();
+		let part = editor.create("Part", workspace).unwrap();
+		editor.set_parent(part, Ref::none()).unwrap();
+		check(&mut editor, "out");
+		let folder = editor.create("Folder", workspace).unwrap();
+		for _ in 0..PARKED_LIMIT {
+			editor.document.dom.insert(folder, InstanceBuilder::new("Folder"));
+		}
+		assert!(editor.destroy(folder).unwrap().len() > PARKED_LIMIT);
+		assert!(editor.document().dom.get_by_ref(folder).is_none(), "the parked instances were let go of");
+		assert!(editor.document().dom.get_by_ref(part).is_some() && editor.is_parked(part) && !editor.is_destroyed(part));
+		editor.set_parent(part, workspace).unwrap();
+		check(&mut editor, "back");
+		assert_eq!(editor.frame().parts.len(), 1);
+		// a destroyed CurrentCamera is no camera
+		let camera = editor.current_camera().unwrap();
+		editor.destroy(camera).unwrap();
+		assert!(editor.current_camera().is_none());
+	}
+
+	/// Relative local content is drawn from the working directory, and saved as it was given: no local path in the file,
+	/// set, loaded, cloned or read back.
+	#[test]
+	fn relative_content_is_saved_as_given() {
+		let here = std::env::current_dir().unwrap().display().to_string();
+		let mut editor = Editor::new(Kind::Place, true, false);
+		let workspace = editor.service("Workspace").unwrap();
+		let part = editor.create("Part", workspace).unwrap();
+		let decal = editor.create("Decal", part).unwrap();
+		set(&mut editor, decal, "Texture", json!("file://textures/brick.png"));
+		let stored = format!("{:?}", editor.document().dom.get_by_ref(decal).unwrap().properties).replace("\\\\", "\\");
+		assert!(stored.contains(&here), "drawn from the working directory: {stored}");
+		let saved = |editor: &Editor| {
+			let mut bytes = Vec::new();
+			editor.save(&[], Format::Rbxlx, &mut bytes).unwrap();
+			bytes
+		};
+		let text = String::from_utf8(saved(&editor)).unwrap();
+		assert!(text.contains("file://textures/brick.png") && !text.contains(&here), "{text}");
+		editor.clone_into(part, workspace).unwrap();
+		let text = String::from_utf8(saved(&editor)).unwrap();
+		assert_eq!(text.matches("file://textures/brick.png").count(), 2, "{text}");
+		assert!(!text.contains(&here));
+		// loaded, added and in place of the scene
+		let bytes = saved(&editor);
+		let mut other = Editor::new(Kind::Place, true, false);
+		let target = other.service("Workspace").unwrap();
+		other.load(read(&bytes).unwrap(), target, false).unwrap();
+		let text = String::from_utf8(saved(&other)).unwrap();
+		assert_eq!(text.matches("file://textures/brick.png").count(), 2, "{text}");
+		assert!(!text.contains(&here));
+		other.load(read(&bytes).unwrap(), Ref::none(), true).unwrap();
+		let text = String::from_utf8(saved(&other)).unwrap();
+		assert!(text.contains("file://textures/brick.png") && !text.contains(&here), "{text}");
+		// set to plain content: nothing kept
+		set(&mut editor, decal, "Texture", json!("rbxassetid://1"));
+		assert!(editor.given(decal, ustr("TextureContent")).is_none() && editor.given(decal, ustr("Texture")).is_none());
 	}
 
 	#[test]

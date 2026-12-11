@@ -309,7 +309,7 @@ pub fn content_names(class: &str, name: &str) -> Option<ContentNames> {
 
 /// A Content or content ID naming a relative local path, as `file://` and that path in `folder`;
 /// None for anything else (an asset, an absolute path, another type).
-fn local_variant(value: &Variant, folder: &Path) -> Option<Variant> {
+pub(crate) fn local_variant(value: &Variant, folder: &Path) -> Option<Variant> {
 	match value {
 		Variant::Content(content) => match content.value() {
 			ContentType::Uri(uri) => relative_file(uri, folder).map(|uri| rbx_dom_weak::types::Content::from_uri(uri).into()),
