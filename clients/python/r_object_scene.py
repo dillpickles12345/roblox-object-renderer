@@ -1025,19 +1025,25 @@ class Scene:
 		position = Vector3(*hit["position"]) if hit.get("position") else None
 		return Hit(instance, position, hit.get("distance"), hit.get("path"), hit.get("class"))
 
-	def save(self, path, instances=None, format=None):
-		"""Saves the scene (or `instances`) as .rbxm, .rbxmx, .rbxl or .rbxlx (by the extension, or `format`)."""
+	def save(self, path, instances=None, format=None, scale=None):
+		"""Saves the scene (or `instances`) as .rbxm, .rbxmx, .rbxl, .rbxlx or .glb (by the extension, or `format`).
+		A .glb is binary glTF for three.js and other engines, `scale` metres a stud (default 0.28, Roblox's)."""
 		request = {"op": "save", "path": os.path.abspath(path)}
 		if instances:
 			request["refs"] = [instance._ref for instance in instances]
 		if format:
 			request["format"] = format
+		if scale is not None:
+			request["scale"] = scale
 		return self._call(request)
 
-	def load(self, path, parent=None, mode="add"):
+	def load(self, path, parent=None, mode="add", scale=None):
 		"""Puts a model or place file in under `parent` (default the Workspace), or with mode="replace" in place of the
-		scene. Returns its top-level Instances."""
+		scene. A .gltf or .glb comes in as a Model of MeshParts, `scale` metres a stud (default 0.28). Returns its
+		top-level Instances."""
 		request = {"op": "load", "path": os.path.abspath(path), "mode": mode}
+		if scale is not None:
+			request["scale"] = scale
 		if parent is not None:
 			request["parent"] = parent._ref
 		if mode == "replace":

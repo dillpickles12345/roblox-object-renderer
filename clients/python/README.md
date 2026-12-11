@@ -13,7 +13,7 @@ with Scene.open(offline=True) as game:
 	ball.Position = Vector3.new(3, 0, 0)
 	game.render("moved.png", 800, 600)
 	hit = game.pick(400, 300)   # a Hit (Instance, Position, Distance, Path) or None
-	game.save("ball.rbxl")      # .rbxm, .rbxmx, .rbxl, .rbxlx
+	game.save("ball.rbxl")      # .rbxm, .rbxmx, .rbxl, .rbxlx, or .glb for three.js
 ```
 
 - `Scene.open(r_object=None, offline=True, kind="place"|"model", lighting="default"|"none", materials="2022"|"legacy", timeout=None)`
@@ -47,6 +47,11 @@ with Scene.open(offline=True) as game:
 - Animations: `track = humanoid.animate(sequence)` plays a KeyframeSequence (an instance in the scene, or a .rbxm path)
   on a rig (a Model, or its Humanoid or AnimationController), with `looped`, `speed`, `weight` and `fade`;
   `track.Stop(fade=0.1)`. What a tween or an animation moves is read from r-object again after each step.
+- glTF, for three.js and other engines: `game.save("scene.glb")` writes the scene as binary glTF 2.0 (shapes,
+  MeshParts' meshes, Color, Transparency, Neon as emissive; local PNG/JPEG images only, never Roblox's textures), and
+  `game.load("robot.glb")` (or `.gltf`) puts it in as a Model of MeshParts. Both take `scale`, metres a stud (default
+  0.28, Roblox's). Draco- or meshopt-compressed files are refused; skins and animations are left out (the reply's
+  `warnings`). See [docs/scene.md](../../docs/scene.md#gltf).
 - Writes are queued and sent as one batch before the next call that needs an answer. `game.flush()` sends them now.
 - Errors raise `RObjectError` with `code`, `message`, `hint` (nearest valid name), `ref`, `property` and `index`. A write holding
   `nan` or an infinity raises `bad_value` at once (JSON has no form for them), and a reply that names no waiting request

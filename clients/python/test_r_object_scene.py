@@ -9,6 +9,7 @@ import math
 import os
 import queue
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -350,6 +351,38 @@ class RObjectTests(unittest.TestCase):
 			self.assertEqual(caught.exception.hint, "Color")
 			saved = game.save(os.path.join(folder, "scene.rbxl"))
 			self.assertGreater(saved["bytes"], 0)
+
+	def test_a_scene_saved_as_glb_loads_back(self):
+		with tempfile.TemporaryDirectory() as folder, Scene.open(offline=True) as game:
+			Instance.new("Part", game.Workspace, Name="Block", Size=Vector3.new(4, 1, 2), Color=Color3.fromRGB(255, 0, 0))
+			Instance.new("Part", game.Workspace, Name="Ball", Shape=Enum.PartType.Ball, Size=Vector3.new(2, 2, 2), Position=Vector3.new(3, 1, 0), Material=Enum.Material.Neon)
+			path = os.path.join(folder, "scene.glb")
+			saved = game.save(path, scale=1)
+			self.assertEqual(saved["nodes"], 2)
+			with open(path, "rb") as file:
+				data = file.read()
+			magic, version, length = struct.unpack_from("<4sII", data, 0)
+			self.assertEqual((magic, version, length), (b"glTF", 2, len(data)))
+			json_length, kind = struct.unpack_from("<II", data, 12)
+			self.assertEqual(kind, 0x4E4F534A)
+			document = json.loads(data[20:20 + json_length])
+			self.assertEqual(sorted(node["name"] for node in document["nodes"]), ["Workspace.Ball", "Workspace.Block"])
+			(model,) = game.load(path, mode="replace", scale=1)
+			self.assertEqual((model.ClassName, model.Name), ("Model", "scene"))
+			# drawn: its meshes are read back from the state dir
+			game.camera.lookAt([0, 4, 12], [0, 0, 0])
+			game.render(None, 96, 72, ids=True)
+			self.assertEqual(game.pick(48, 36).Instance.Name, "Workspace.Block")
+			parts = model.GetChildren()
+			self.assertEqual(sorted(part.Name for part in parts), ["Workspace.Ball", "Workspace.Block"])
+			block = next(part for part in parts if part.Name == "Workspace.Block")
+			size = block.get("Size")
+			self.assertTrue(abs(size.X - 4) < 1e-4 and abs(size.Y - 1) < 1e-4 and abs(size.Z - 2) < 1e-4, size)
+			ball = next(part for part in parts if part.Name == "Workspace.Ball")
+			self.assertEqual(ball.get("Material").Name, "Neon")
+			with self.assertRaises(RObjectError) as caught:
+				game.save(os.path.join(folder, "scene.gltf"))
+			self.assertEqual(caught.exception.code, "bad_request")
 
 	def test_names_defaults_and_a_camera_without_a_matrix(self):
 		with Scene.open(offline=True) as game:

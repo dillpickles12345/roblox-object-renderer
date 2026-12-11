@@ -307,6 +307,85 @@ test("a scene draws and picks", { skip: !existsSync(rObject) && "no r-object bin
 	}
 });
 
+/** A binary glTF read as three.js's GLTFLoader reads one, in a few lines: the header, the JSON chunk and the BIN chunk,
+ * and each accessor's floats from its view. Throws on anything malformed. */
+function parseGlb(buffer) {
+	const view = new DataView(buffer.buffer, buffer.byteOffset, buffer.byteLength);
+	assert.equal(view.getUint32(0, true), 0x46546c67, "magic glTF");
+	assert.equal(view.getUint32(4, true), 2, "version 2");
+	assert.equal(view.getUint32(8, true), buffer.byteLength, "length is the file's");
+	const chunks = [];
+	for (let at = 12; at < buffer.byteLength; ) {
+		const length = view.getUint32(at, true);
+		const type = view.getUint32(at + 4, true);
+		assert.equal(length % 4, 0, "chunks are 4-byte aligned");
+		assert.ok(at + 8 + length <= buffer.byteLength, "a chunk inside the file");
+		chunks.push({ type, data: buffer.subarray(at + 8, at + 8 + length) });
+		at += 8 + length;
+	}
+	assert.equal(chunks[0].type, 0x4e4f534a, "the JSON chunk first");
+	assert.equal(chunks[1].type, 0x004e4942, "then the BIN chunk");
+	const json = JSON.parse(new TextDecoder().decode(chunks[0].data));
+	const bin = chunks[1].data;
+	assert.equal(json.buffers[0].byteLength, bin.byteLength);
+	const floats = (index) => {
+		const accessor = json.accessors[index];
+		const bufferView = json.bufferViews[accessor.bufferView];
+		const width = { SCALAR: 1, VEC2: 2, VEC3: 3, VEC4: 4 }[accessor.type];
+		assert.equal(accessor.componentType, 5126);
+		assert.ok(bufferView.byteOffset + bufferView.byteLength <= bin.byteLength && bufferView.byteOffset % 4 === 0);
+		const values = new Float32Array(bin.buffer.slice(bin.byteOffset + bufferView.byteOffset, bin.byteOffset + bufferView.byteOffset + bufferView.byteLength));
+		assert.equal(values.length, accessor.count * width);
+		return { accessor, values, width };
+	};
+	return { json, bin, floats };
+}
+
+test("a scene saved as .glb parses as glTF and loads back", { skip: !existsSync(rObject) && "no r-object binary (set R_OBJECT_BIN)" }, async () => {
+	const folder = mkdtempSync(path.join(os.tmpdir(), "r-object-scene-node-"));
+	const game = await Scene.open({ offline: true });
+	try {
+		Instance.new("Part", game.Workspace, { Name: "Block", Size: Vector3.new(4, 1, 2), Color: Color3.fromRGB(255, 0, 0) });
+		Instance.new("Part", game.Workspace, { Name: "Ball", Shape: Enum.PartType.Ball, Size: Vector3.new(2, 2, 2), Position: Vector3.new(3, 1, 0), Material: Enum.Material.Neon });
+		Instance.new("Part", game.Workspace, { Name: "Glass", Size: Vector3.new(2, 2, 0.5), Position: Vector3.new(-3, 1, 0), Transparency: 0.5 });
+		const file = path.join(folder, "scene.glb");
+		const saved = await game.save(file);
+		assert.equal(saved.nodes, 3);
+		const { json, floats } = parseGlb(readFileSync(file));
+		assert.equal(json.asset.version, "2.0");
+		const byName = (name) => json.nodes.find((node) => node.name === `Workspace.${name}`);
+		for (const [name, half] of [["Block", [2, 0.5, 1]], ["Ball", [1, 1, 1]], ["Glass", [1, 1, 0.25]]]) {
+			const primitive = json.meshes[byName(name).mesh].primitives[0];
+			const { accessor, values } = floats(primitive.attributes.POSITION);
+			for (let axis = 0; axis < 3; axis++) {
+				const column = values.filter((_, index) => index % 3 === axis);
+				assert.ok(Math.abs(Math.max(...column) - half[axis] * 0.28) < 1e-5 && Math.abs(accessor.max[axis] - Math.max(...column)) < 1e-6, `${name} axis ${axis}`);
+				assert.ok(Math.abs(Math.min(...column) + half[axis] * 0.28) < 1e-5 && Math.abs(accessor.min[axis] - Math.min(...column)) < 1e-6, `${name} axis ${axis}`);
+			}
+			assert.equal(floats(primitive.attributes.NORMAL).accessor.count, accessor.count);
+			assert.equal(json.accessors[primitive.indices].count % 3, 0);
+		}
+		const material = (name) => json.materials[json.meshes[byName(name).mesh].primitives[0].material];
+		assert.deepEqual(material("Ball").emissiveFactor.length, 3);
+		assert.equal(material("Glass").alphaMode, "BLEND");
+		assert.ok(Math.abs(byName("Ball").translation[0] - 3 * 0.28) < 1e-6);
+		const [model] = await game.load(file, { mode: "replace", scale: 0.28 });
+		assert.equal(model.ClassName, "Model");
+		// drawn: its meshes are read back from the state dir
+		await game.render({ width: 96, height: 72, ids: true, camera: { eye: [0, 4, 12], target: [0, 0, 0] } });
+		assert.equal((await game.pick(48, 36)).Instance.Name, "Workspace.Block");
+		const parts = await model.GetChildren();
+		assert.deepEqual(parts.map((part) => part.Name).sort(), ["Workspace.Ball", "Workspace.Block", "Workspace.Glass"]);
+		const block = parts.find((part) => part.Name === "Workspace.Block");
+		const size = await block.get("Size");
+		assert.ok(Math.abs(size.X - 4) < 1e-4 && Math.abs(size.Y - 1) < 1e-4 && Math.abs(size.Z - 2) < 1e-4);
+		await assert.rejects(game.save(path.join(folder, "scene.gltf")), (error) => error.code === "bad_request");
+	} finally {
+		await game.close();
+		rmSync(folder, { recursive: true, force: true });
+	}
+});
+
 /** A program on the PATH, or null. */
 function onPath(name) {
 	try {

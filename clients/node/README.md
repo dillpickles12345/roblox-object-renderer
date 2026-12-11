@@ -13,7 +13,7 @@ await game.render({ out: "ball.png", width: 800, height: 600 });
 ball.Position = Vector3.new(3, 0, 0);
 await game.render({ out: "moved.png", width: 800, height: 600 });
 const hit = await game.pick(400, 300); // { Instance, Position, Distance, Path, ClassName } or null
-await game.save("ball.rbxl");
+await game.save("ball.rbxl"); // .rbxm, .rbxmx, .rbxl, .rbxlx, or .glb for three.js
 await game.close();
 ```
 
@@ -54,6 +54,11 @@ await game.close();
   KeyframeSequence (an instance in the scene, or a .rbxm path) on a rig (a Model, or its Humanoid or
   AnimationController); `await track.stop({ fade })`. What a tween or an animation moves is dropped from the client's
   copy at each step: read it with `await inst.get(..)`.
+- glTF, for three.js and other engines: `await game.save("scene.glb")` writes the scene as binary glTF 2.0 (shapes,
+  MeshParts' meshes, Color, Transparency, Neon as emissive; local PNG/JPEG images only, never Roblox's textures), and
+  `await game.load("robot.glb")` (or `.gltf`) puts it in as a Model of MeshParts. Both take `{ scale }`, metres a stud
+  (default 0.28, Roblox's): `game.save(file, null, null, { scale: 1 })`. Draco- or meshopt-compressed files are
+  refused; skins and animations are left out (the reply's `warnings`). See [docs/scene.md](../../docs/scene.md#gltf).
 - Errors reject with `RObjectError` (`code`, `hint`, `ref`, `property`, `index`). A write holding `NaN` or an infinity throws
   `bad_value` at once (JSON has no form for them), and a reply that names no waiting request fails the oldest one.
 

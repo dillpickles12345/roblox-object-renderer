@@ -776,15 +776,17 @@ export class Scene {
 		return { Instance: instance, Position: hit.position ? new Vector3(...hit.position) : null, Distance: hit.distance, Path: hit.path, ClassName: hit.class };
 	}
 
-	/** Saves the scene (or `instances`) as .rbxm, .rbxmx, .rbxl or .rbxlx. */
-	async save(file, instances, format) {
-		return this.call({ op: "save", path: path.resolve(file), ...(instances ? { refs: instances.map((i) => i.$ref) } : {}), ...(format ? { format } : {}) });
+	/** Saves the scene (or `instances`) as .rbxm, .rbxmx, .rbxl, .rbxlx or .glb (binary glTF for three.js; `scale` metres
+	 * a stud, default 0.28, Roblox's). */
+	async save(file, instances, format, { scale } = {}) {
+		return this.call({ op: "save", path: path.resolve(file), ...(instances ? { refs: instances.map((i) => i.$ref) } : {}), ...(format ? { format } : {}), ...(scale != null ? { scale } : {}) });
 	}
 
-	/** Puts a model or place file in under `parent` (default the Workspace), or with mode "replace" in place of the scene. */
-	async load(file, { parent, mode = "add" } = {}) {
+	/** Puts a model or place file in under `parent` (default the Workspace), or with mode "replace" in place of the scene.
+	 * A .gltf or .glb comes in as a Model of MeshParts (`scale` metres a stud, default 0.28). */
+	async load(file, { parent, mode = "add", scale } = {}) {
 		if (mode === "replace") this.instances.clear();
-		return this.items(await this.call({ op: "load", path: path.resolve(file), mode, ...(parent ? { parent: parent.$ref } : {}) }));
+		return this.items(await this.call({ op: "load", path: path.resolve(file), mode, ...(parent ? { parent: parent.$ref } : {}), ...(scale != null ? { scale } : {}) }));
 	}
 
 	async find(dotted) {
