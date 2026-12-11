@@ -1,8 +1,9 @@
 """Re-runs the parity checks (`r-object compare`; Studio captures are cached, so only r-object renders again
 unless the model or camera changed): Studio's R15 and R6 rigs and a few classic catalog items (gear and SpecialMesh hats, by asset id, iso views), and prints each one's agreement
-next to the previous report's.
+next to the previous report's, and the capture Studio's canary check (each `r-object compare` checks the capture
+Studio against its golden before it captures: docs/parity.md).
 
-    python tools/parity.py [name ...]
+    python tools/parity.py [--allow-canary-drift] [name ...]
 """
 
 import json
@@ -31,15 +32,23 @@ def pixels(report):
 	return view["exactPercent"], view["within8Percent"]
 
 
+def canary(report):
+	"""The run's canary status and its captures fresh / cached (report.json's provenance)."""
+	provenance = json.load(open(report)).get("provenance", {})
+	status = (provenance.get("canary") or {}).get("status", "none")
+	return f"canary {status}, {provenance.get('fresh', 0)} fresh / {provenance.get('cached', 0)} cached"
+
+
 def main():
-	names = sys.argv[1:] or list(CLOSE_UPS)
+	flags = [arg for arg in sys.argv[1:] if arg.startswith("--")]
+	names = [arg for arg in sys.argv[1:] if not arg.startswith("--")] or list(CLOSE_UPS)
 	for name in names:
 		source, eye, look, fov = CLOSE_UPS[name]
 		source, _, views = source.partition("@")
 		out = os.path.join("out", "compare", name)
 		report = os.path.join(out, "report.json")
 		before = pixels(report) if os.path.exists(report) else None
-		command = [R_OBJECT, "compare", source, "--out", out]
+		command = [R_OBJECT, "compare", source, "--out", out] + flags
 		if views:
 			command += ["--views", views]
 		if eye is not None:
@@ -51,7 +60,7 @@ def main():
 			continue
 		after = pixels(report)
 		previous = f" (before {before[0]:.2f} / {before[1]:.2f})" if before else ""
-		print(f"{name:24s} within 2 {after[0]:6.2f}%  within 8 {after[1]:6.2f}%{previous}")
+		print(f"{name:24s} within 2 {after[0]:6.2f}%  within 8 {after[1]:6.2f}%{previous}  ({canary(report)})")
 
 
 main()
