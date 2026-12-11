@@ -17,7 +17,8 @@ pub struct StudioSettings {
 	pub edit_quality: String,
 	/// `settings().Rendering.MeshPartDetailLevel`'s name
 	pub mesh_detail: String,
-	/// The capture place's `Lighting.Technology` (scripts cannot set it: `r-object studio open --technology`)
+	/// The capture place's `Lighting.Technology`: scripts can neither read nor set it, so it comes from
+	/// the place file the capture Studio opened (`r-object studio open --technology`); "?" when that is unknown
 	pub technology: String,
 	/// The capture Studio window's DPI (96 per 100 % scaling): the scale Studio draws GUIs at is DPI / 96
 	pub dpi: u32,

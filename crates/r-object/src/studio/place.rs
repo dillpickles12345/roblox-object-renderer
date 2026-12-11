@@ -56,6 +56,17 @@ pub fn lighting_builder(environment: &Environment) -> InstanceBuilder {
 		.with_property("FogEnd", environment.fog_end)
 }
 
+/// The `Lighting.Technology` a capture place file was written with, by name (`r-object studio open --technology`):
+/// scripts in the capture Studio cannot read it, nor set it.
+pub fn technology(place: &[u8]) -> Option<String> {
+	let dom = rbx_binary::from_reader(place).ok()?;
+	let lighting = dom.descendants().find(|instance| instance.class == "Lighting")?;
+	let Some(Variant::Enum(value)) = lighting.properties.get(&rbx_dom_weak::ustr("Technology")) else {
+		return None;
+	};
+	crate::scene::props::enum_name("Technology", value.to_u32()).map(str::to_string)
+}
+
 /// Workspace attribute naming the place's material generation ("2022" / "pre2022"): scripts cannot
 /// read `MaterialService.Use2022Materials`, so captures key their cache on this instead.
 pub const MATERIALS_ATTRIBUTE: &str = "RObjectMaterials";
@@ -84,4 +95,19 @@ pub fn build_with(environment: &Environment, materials_2022: bool, mesh_lods: Op
 	let mut bytes = Vec::new();
 	rbx_binary::to_writer(&mut bytes, &dom, &[workspace, lighting, materials]).map_err(|error| anyhow!("writing the capture place: {error}"))?;
 	Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// The technology a capture place was written with reads back from its file, by name.
+	#[test]
+	fn a_capture_places_technology_reads_back_from_its_file() {
+		let future = Environment { technology: 4, ..Environment::default() };
+		assert_eq!(technology(&build(&future, true).unwrap()).as_deref(), Some("Future"));
+		let default = Environment::default();
+		assert_eq!(technology(&build(&default, true).unwrap()).as_deref(), crate::scene::props::enum_name("Technology", default.technology));
+		assert_eq!(technology(b"not a place"), None);
+	}
 }

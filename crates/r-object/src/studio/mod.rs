@@ -65,7 +65,18 @@ impl CaptureStudio {
 	#[cfg(windows)]
 	pub fn settings(&mut self) -> Result<provenance::StudioSettings> {
 		let read = self.luau(provenance::SETTINGS_READBACK).context("reading back the capture Studio's settings")?;
-		provenance::StudioSettings::parse(&read, self.window()?.dpi)
+		let window = self.window()?;
+		let mut settings = provenance::StudioSettings::parse(&read, window.dpi)?;
+		// scripts cannot read Lighting.Technology (Studio 0.750: "lacking capability RobloxScript"): the
+		// place file Studio opened says it (its window title names it), else the one r-object writes
+		if settings.technology == "?" {
+			let titled = window.title.split(" - Roblox Studio").next().map(std::path::PathBuf::from).filter(|path| path.is_file());
+			let path = titled.unwrap_or_else(|| crate::output::state_dir().join("studio").join(place::place_file_name()));
+			if let Some(technology) = std::fs::read(&path).ok().and_then(|bytes| place::technology(&bytes)) {
+				settings.technology = technology;
+			}
+		}
+		Ok(settings)
 	}
 
 	pub fn luau(&mut self, code: &str) -> Result<String> {
