@@ -31,7 +31,7 @@ use super::compare::{CaptureSession, derived_images, write_comparison};
 use crate::output;
 use crate::render::camera::{Camera, CameraSpec};
 use crate::render::environment::sun_direction;
-use crate::render::{Background, Renderer, ViewRequest};
+use crate::render::{Renderer, ViewRequest};
 use crate::scene::build::{ModelBuilder, PartSpec, facing};
 use crate::scene::{self, Environment};
 
@@ -230,7 +230,7 @@ pub fn run(renderer: &Renderer, experiment: Experiment, out: &Path) -> Result<()
 			scene.environment = run.environment.clone();
 			baseline(&mut scene.environment);
 			scene.materials.use_2022 = session.materials_2022;
-			let request = ViewRequest { width, height, camera: camera.spec(), background: Background::Sky, ..Default::default() };
+			let request = captured_view(&camera, width, height, session.gui_scale);
 			let (images, stats) = renderer.render(&scene, std::slice::from_ref(&request))?;
 			for missing in &stats.missing {
 				eprintln!("r-object: calibrate {}/{}: missing {missing}", experiment.name, run.label);
@@ -281,7 +281,7 @@ pub fn run(renderer: &Renderer, experiment: Experiment, out: &Path) -> Result<()
 		}
 		// the camera Studio captured from, exactly (r-object's own framing widens the bounds by what
 		// meshes draw)
-		let request = ViewRequest { width, height, camera: camera.spec(), background: Background::Sky, ..Default::default() };
+		let request = captured_view(&camera, width, height, session.gui_scale);
 		let (images, stats) = renderer.render(&scene, std::slice::from_ref(&request))?;
 		for missing in &stats.missing {
 			eprintln!("r-object: calibrate {}/{}: missing {missing}", experiment.name, run.label);
@@ -340,6 +340,14 @@ pub fn run(renderer: &Renderer, experiment: Experiment, out: &Path) -> Result<()
 	}
 	output::write_atomic(&out.join("samples.json"), serde_json::to_string_pretty(&results)?.as_bytes())?;
 	Ok(())
+}
+
+/// The view r-object draws against a capture from `camera`: at the capture's size, over the sky, and with GUIs
+/// at the capture Studio's DPI scale (`studio_gui_scale`, the session's), as `r-object compare` draws them
+/// (`compare::compared_view`). r-object's default (`height / 744`, 1.5 at 1116) drew a 200 x 50 BillboardGui
+/// 300 pixels wide against a 96 dpi Studio's 200. None (offline, `R_OBJECT_RERENDER`) keeps the default.
+fn captured_view(camera: &Camera, width: u32, height: u32, studio_gui_scale: Option<f32>) -> ViewRequest {
+	super::compare::compared_view(&ViewRequest { camera: camera.spec(), ..Default::default() }, width, height, None, studio_gui_scale)
 }
 
 /// Whether `R_OBJECT_BASELINE` names `part` (`playback`: timeline runs draw the model as authored, each
@@ -4670,3 +4678,21 @@ fn view_spec<'a>(spec: &'a str, name: &str) -> Result<(Vec3, Vec3, f32, &'a std:
 	Ok((Vec3::new(numbers[0], numbers[1], numbers[2]), Vec3::new(numbers[3], numbers[4], numbers[5]), numbers[6], std::path::Path::new(path)))
 }
 
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::render::Background;
+
+	/// r-object's side of a calibration draws GUIs at the capture Studio's DPI scale, as `r-object compare` does
+	/// ([`captured_view`]): from the camera Studio captured, at its size, over the sky; offline, r-object's default.
+	#[test]
+	fn a_calibration_draws_guis_at_the_capture_studios_scale() {
+		let camera = CameraSpec::LookAt { eye: [20.0, 10.0, -20.0], target: [0.0, 2.0, 0.0], fov: 70.0 }.place(None, 1644, 1116);
+		let view = captured_view(&camera, 1644, 1116, Some(1.0));
+		assert_eq!(view.gui_scale, Some(1.0));
+		assert_eq!((view.width, view.height), (1644, 1116));
+		assert!(matches!(view.background, Background::Sky));
+		assert_eq!(view.camera.place(None, 1644, 1116).cframe_components(), camera.cframe_components());
+		assert_eq!(captured_view(&camera, 1644, 1116, None).gui_scale, None);
+	}
+}

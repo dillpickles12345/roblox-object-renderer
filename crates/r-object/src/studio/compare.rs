@@ -664,7 +664,7 @@ pub fn run(renderer: &Renderer, options: &CompareOptions) -> Result<CompareRepor
 /// SurfaceGui out by the DPI scale of the screen its window is on, not by the image's height: r-object's default
 /// (`height / 744`, 1.5 at 1116) drew a 200 x 50 BillboardGui 300 pixels wide against a 96 dpi Studio's 200.
 #[cfg(any(windows, test))]
-fn compared_view(view: &ViewRequest, width: u32, height: u32, lod: Option<crate::lod::Lod>, studio_gui_scale: Option<f32>) -> ViewRequest {
+pub(super) fn compared_view(view: &ViewRequest, width: u32, height: u32, lod: Option<crate::lod::Lod>, studio_gui_scale: Option<f32>) -> ViewRequest {
 	ViewRequest { width, height, background: Background::Sky, lod: lod.or(view.lod), gui_scale: view.gui_scale.or(studio_gui_scale), ..view.clone() }
 }
 

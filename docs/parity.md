@@ -58,7 +58,7 @@ Pixel agreement (percentage of pixels within `2/255` / `8/255` of Studio):
 
 ## Calibration experiments
 
-`r-object studio calibrate <experiment>` builds a synthetic test scene in code (swatches, spheres, panels, emitters, lights), captures it in Studio, renders it in `r-object`, and outputs `out/calibrate/<experiment>/<run>/studio.png`, `r-object.png`, and `samples.json` (sampled pixel values at known world points for curve fitting).
+`r-object studio calibrate <experiment>` builds a synthetic test scene in code (swatches, spheres, panels, emitters, lights), captures it in Studio, renders it in `r-object`, and outputs `out/calibrate/<experiment>/<run>/studio.png`, `r-object.png`, and `samples.json` (sampled pixel values at known world points for curve fitting). As in `r-object compare`, `r-object`'s side draws GUIs at the capture Studio's DPI scale (its window's DPI / 96); re-rendered offline (`R_OBJECT_RERENDER=1`), at `r-object`'s default (the image's height / 744).
 
 Available experiment families are registered in `experiment()` in `crates/r-object/src/studio/calibrate.rs`, including `material-*`, `ibl-*`, `sky-*`, `atmosphere-*`, `fog*`, `post-*`, `bloom-*`, `neon-*`, `glass-*`, `light-*`, `lg-*` (light grid), `ao-*`, `shadow-*`, `particle-*`, `beam-*`, `trail-*`, `legacy-*`, `gui-*`, and `forcefield-*`.
 

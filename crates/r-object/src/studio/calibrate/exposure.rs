@@ -33,7 +33,7 @@ use serde::{Deserialize, Serialize};
 use super::timeline::{self, Captured, Marker, Timeline};
 use super::{Experiment, Run};
 use crate::output;
-use crate::render::{Background, Renderer, ViewRequest};
+use crate::render::Renderer;
 use crate::scene;
 use crate::studio::CaptureStudio;
 use crate::studio::compare::CaptureSession;
@@ -677,7 +677,7 @@ pub fn run(renderer: &Renderer, experiment: Experiment, exposure: &Exposure, out
 	// r-object: every captured frame at its time with Studio's frame times, a seed per play, in the window
 	// Studio's frame counted in, and without the effect (particles, trails and beams)
 	let started = Instant::now();
-	let request = ViewRequest { width, height, camera: camera.spec(), background: Background::Sky, ..Default::default() };
+	let request = super::captured_view(&camera, width, height, session.gui_scale);
 	let mut sums: Vec<Sums> = (0..record.groups).map(|_| Sums::new(windows, pixels)).collect();
 	let mut bare_sums = Sums::new(windows, pixels);
 	let mut drawn = 0;
