@@ -171,6 +171,10 @@ pub trait Commands {
 	}
 	/// Called once each time the worker goes quiet.
 	fn release_idle(&mut self) {}
+	/// The reply to a line that is not JSON, in this host's own form; `None` keeps the worker's `{"error": ...}`.
+	fn unparsed(&mut self, _error: &anyhow::Error) -> Option<Value> {
+		None
+	}
 }
 
 /// r-object's own worker: viewports and assets only.
@@ -188,14 +192,18 @@ impl<'a> Worker<'a> {
 		Self { assets, renderer: None, commands }
 	}
 
-	/// The reply to one request line; a failure is `{"error": ...}`.
+	/// The reply to one request line; a failure is `{"error": ...}`, a line that is not JSON the host's reply to it
+	/// ([`Commands::unparsed`]) when it has one.
 	pub fn answer(&mut self, line: &str) -> Value {
-		self.try_answer(line).unwrap_or_else(|error| json!({ "error": format!("{error:#}") }))
+		let request: Value = match serde_json::from_str(line).context("a request is one JSON object a line") {
+			Ok(request) => request,
+			Err(error) => return self.commands.unparsed(&error).unwrap_or_else(|| json!({ "error": format!("{error:#}") })),
+		};
+		self.try_answer(&request).unwrap_or_else(|error| json!({ "error": format!("{error:#}") }))
 	}
 
-	fn try_answer(&mut self, line: &str) -> Result<Value> {
-		let request: Value = serde_json::from_str(line).context("a request is one JSON object a line")?;
-		if let Some(reply) = self.commands.handle(&request) {
+	fn try_answer(&mut self, request: &Value) -> Result<Value> {
+		if let Some(reply) = self.commands.handle(request) {
 			return reply;
 		}
 		match request.get("command") {
@@ -214,7 +222,7 @@ impl<'a> Worker<'a> {
 					let gpu = Gpu::with_memory_hints(wgpu::MemoryHints::MemoryUsage)?;
 					self.renderer = Some(Renderer::new(Arc::new(gpu), self.assets.clone())?);
 				}
-				render(self.renderer.as_ref().unwrap(), &request)
+				render(self.renderer.as_ref().unwrap(), request)
 			}
 		}
 	}
@@ -452,6 +460,25 @@ mod tests {
 				assert!(draw(transparency, same.clone()) == four, "transparency {transparency}: {same}");
 			}
 		}
+		let _ = std::fs::remove_dir_all(&state);
+	}
+
+	/// A line that is not JSON gets the host's reply when it shapes one; the worker's own form otherwise.
+	#[test]
+	fn a_host_shapes_the_reply_to_a_line_that_is_not_json() {
+		struct Shaped;
+		impl Commands for Shaped {
+			fn unparsed(&mut self, error: &anyhow::Error) -> Option<Value> {
+				Some(json!({ "id": null, "ok": false, "error": { "code": "bad_request", "message": format!("{error:#}") } }))
+			}
+		}
+		let state = std::env::temp_dir().join(format!("r-object-viewport-worker-unparsed-{}", std::process::id()));
+		let assets = r_object_assets::Assets::new(r_object_assets::AssetConfig { offline: true, ..r_object_assets::AssetConfig::new(&state) });
+		let mut shaped = Shaped;
+		let reply = Worker::new(assets.clone(), &mut shaped).answer("{not json");
+		assert_eq!((&reply["id"], &reply["ok"], &reply["error"]["code"]), (&Value::Null, &json!(false), &json!("bad_request")), "{reply}");
+		let mut host = ();
+		assert!(Worker::new(assets, &mut host).answer("{not json")["error"].is_string());
 		let _ = std::fs::remove_dir_all(&state);
 	}
 

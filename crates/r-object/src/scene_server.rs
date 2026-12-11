@@ -742,6 +742,11 @@ impl crate::viewport::Commands for SceneServer {
 		Some(Ok(self.handle_op(request)))
 	}
 
+	/// A line that is not JSON has no id to answer under: `{"id": null, "ok": false, ..}`.
+	fn unparsed(&mut self, error: &anyhow::Error) -> Option<Value> {
+		Some(json!({ "id": null, "ok": false, "error": bad(format!("{error:#}")).to_json() }))
+	}
+
 	fn release_idle(&mut self) {
 		if let Some(renderer) = &self.renderer {
 			renderer.release_idle();

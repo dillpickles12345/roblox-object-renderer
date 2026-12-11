@@ -117,10 +117,10 @@ fn lines_without_an_op_go_to_the_viewport_worker() {
 	let stats = lines.iter().find(|line| line["id"] == json!(1)).expect("the stats reply");
 	assert_eq!(stats["ok"], json!(true), "{stats}");
 	assert!(stats.get("instances").is_some(), "{stats}");
-	// the worker answers the other two in its own form: a string error, not the scene server's code
 	assert_eq!(lines.len(), 3, "{lines:?}");
-	for line in &lines[1..] {
-		assert!(line["error"].is_string(), "{line}");
-	}
+	// the worker answers the line without an op in its own form: a string error, not the scene server's code
+	assert!(lines[1]["error"].is_string(), "{}", lines[1]);
+	// a line that is not JSON gets the scene protocol's reply, with no id to answer under
+	assert_eq!((&lines[2]["id"], &lines[2]["ok"], &lines[2]["error"]["code"]), (&Value::Null, &json!(false), &json!("bad_request")), "{}", lines[2]);
 	let _ = std::fs::remove_dir_all(&dir);
 }
