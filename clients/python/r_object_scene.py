@@ -19,7 +19,8 @@ import shutil
 import subprocess
 import sys
 import threading
-from collections import deque
+import time
+from collections import OrderedDict, deque
 
 PROTOCOL = 1
 
@@ -421,6 +422,28 @@ def decode(value, scene):
 	return value
 
 
+def _line(request):
+	"""A request as its JSON line. NaN and infinities have no JSON form (Python would write `NaN`, which no JSON reader
+	takes): refused here, before anything is sent, as r-object refuses a value it cannot take."""
+	try:
+		return json.dumps(request, allow_nan=False)
+	except ValueError:
+		props = request.get("props") or request.get("attributes") or {}
+		property = next(iter(props)) if isinstance(props, dict) and len(props) == 1 else None
+		raise RObjectError("bad_value", "NaN and infinite numbers cannot be sent (JSON has no form for them)", ref=request.get("ref"), property=property) from None
+
+
+def _unmatched(message, id):
+	"""A reply that answers no waiting request by its id, as the error of the oldest one waiting."""
+	error = message.get("error")
+	if isinstance(error, dict):
+		code, text = error.get("code") or "io", error.get("message", "")
+	else:
+		code, text = "io", str(error) if error is not None else json.dumps(message)[:200]
+	what = "with no id" if id is None else f"with the id {id!r}, which no waiting request has"
+	return {"ok": False, "error": {"code": code, "message": f"r-object sent a reply {what}, taken as the answer to the oldest waiting request: {text}"}}
+
+
 # ---------------------------------------------------------------------------------------------------- transport
 
 
@@ -517,13 +540,17 @@ class Scene:
 
 	_current = None
 
-	def __init__(self, transport, name="main"):
+	def __init__(self, transport, name="main", timeout=None):
 		self._transport = transport
 		self._name = name
+		#: Seconds a call waits for its reply before it raises RObjectError("timeout"); None waits as long as r-object runs
+		self.timeout = timeout
 		self._next_id = 0
 		self._next_ref = 0
 		self._queue = []
 		self._replies = {}
+		# the requests sent and not answered yet, oldest first: True while a call waits, False once it gave up
+		self._pending = OrderedDict()
 		self._done = threading.Condition()
 		self._closed = False
 		self._instances = {}
@@ -533,9 +560,10 @@ class Scene:
 		Scene._current = self
 
 	@classmethod
-	def open(cls, r_object=None, offline=True, kind="place", lighting="default", materials="2022", state_dir=None, transport=None):
-		"""Starts `r-object scene` and makes a new scene in it. `transport` replaces the child process (tests)."""
-		scene = cls(transport or StdioTransport(r_object, offline, state_dir))
+	def open(cls, r_object=None, offline=True, kind="place", lighting="default", materials="2022", state_dir=None, transport=None, timeout=None):
+		"""Starts `r-object scene` and makes a new scene in it. `timeout`: seconds a call waits for its reply (default: as
+		long as r-object runs). `transport` replaces the child process (tests)."""
+		scene = cls(transport or StdioTransport(r_object, offline, state_dir), timeout=timeout)
 		hello = scene._call({"op": "hello", "protocol": PROTOCOL})
 		scene.adapter = hello.get("adapter")
 		scene._call({"op": "new", "kind": kind, "lighting": lighting, "materials": materials})
@@ -562,39 +590,70 @@ class Scene:
 					message = json.loads(line)
 				except ValueError:
 					continue
+				if not isinstance(message, dict):
+					message = {"error": {"code": "io", "message": "a line that is not a reply: " + line[:200]}}
 				if "event" in message and "id" not in message:
 					if message.get("event") == "warning":
 						self.warnings.append(message.get("message", ""))
 					continue
 				with self._done:
-					self._replies[message.get("id")] = message
+					self._file(message)
 					self._done.notify_all()
 		finally:
 			with self._done:
 				self._closed = True
 				self._done.notify_all()
 
+	def _file(self, message):
+		"""Files a reply under the request it answers. Replies come in request order, so one without an id, or with an id
+		no request has, answers the oldest request still waiting: that call fails with what the reply says rather than
+		wait for a reply that will not come."""
+		id = message.get("id")
+		key = id if isinstance(id, (int, str)) and not isinstance(id, bool) else None
+		if key is None or key not in self._pending:
+			if not self._pending:
+				return
+			key = next(iter(self._pending))
+			message = _unmatched(message, id)
+		waiting = self._pending.pop(key)
+		if waiting:
+			self._replies[key] = message
+
 	def _send(self, request):
-		self._next_id += 1
-		request = dict(request, id=self._next_id)
+		id = self._next_id + 1
+		request = dict(request, id=id)
 		if self._name != "main":
 			request.setdefault("scene", self._name)
+		line = _line(request)
+		self._next_id = id
+		with self._done:
+			self._pending[id] = True
 		try:
-			self._transport.send(json.dumps(request))
+			self._transport.send(line)
 		except OSError as error:
+			with self._done:
+				self._pending.pop(id, None)
 			raise RObjectError("io", f"r-object is gone: {error}\n{self._tail()}")
-		return self._next_id
+		return id
 
 	def _tail(self):
 		tail = getattr(self._transport, "tail", None)
 		return tail() if tail else ""
 
 	def _wait(self, id):
+		deadline = None if self.timeout is None else time.monotonic() + self.timeout
 		with self._done:
 			while id not in self._replies:
 				if self._closed:
+					self._pending.pop(id, None)
 					raise RObjectError("io", "r-object closed its output\n" + self._tail())
-				self._done.wait(1.0)
+				left = 1.0 if deadline is None else deadline - time.monotonic()
+				if left <= 0:
+					# its reply, should it come, is dropped
+					if id in self._pending:
+						self._pending[id] = False
+					raise RObjectError("timeout", f"no reply from r-object in {self.timeout:g} s\n" + self._tail())
+				self._done.wait(min(left, 1.0))
 			reply = self._replies.pop(id)
 		if not reply.get("ok", False):
 			error = reply.get("error")
@@ -603,6 +662,7 @@ class Scene:
 
 	def _call(self, request):
 		"""Sends the queued writes and `request` together and waits for both: an error in the writes raises first."""
+		_line(request)
 		pending = self._send_queue()
 		id = self._send(request)
 		if pending is not None:
@@ -623,6 +683,7 @@ class Scene:
 		return self._send({"op": "batch", "ops": ops})
 
 	def _enqueue(self, op):
+		_line(op)
 		self._queue.append(op)
 
 	def flush(self):
@@ -774,17 +835,17 @@ class Instance:
 		if scene is None:
 			raise RObjectError("bad_request", "no scene: open one with Scene.open() first")
 		ref = scene._new_ref()
-		instance = scene._instance(ref, class_name)
 		request = {"op": "create", "class": class_name, "ref": ref}
 		if parent is not None:
 			request["parent"] = parent._ref
 		if props:
 			request["props"] = {name: encode(value) for name, value in props.items()}
-			instance._props.update(props)
+		scene._enqueue(request)
+		instance = scene._instance(ref, class_name)
+		instance._props.update(props)
 		instance._props.setdefault("Name", props.get("Name", class_name))
 		if parent is not None:
 			instance._props["Parent"] = parent
-		scene._enqueue(request)
 		return instance
 
 	@property
@@ -809,13 +870,13 @@ class Instance:
 		if name.startswith("_"):
 			object.__setattr__(self, name, value)
 			return
+		self._scene._enqueue({"op": "set", "ref": self._ref, "props": {name: encode(value)}})
 		self._props[name] = value
 		if name in ("Position", "Orientation", "Rotation"):
 			self._props.pop("CFrame", None)
 		if name == "CFrame":
 			self._props.pop("Position", None)
 			self._props.pop("Orientation", None)
-		self._scene._enqueue({"op": "set", "ref": self._ref, "props": {name: encode(value)}})
 
 	def get(self, name):
 		"""A property read from r-object (the queued writes sent first)."""

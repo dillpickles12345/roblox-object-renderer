@@ -16,15 +16,18 @@ with Scene.open(offline=True) as game:
 	game.save("ball.rbxl")      # .rbxm, .rbxmx, .rbxl, .rbxlx
 ```
 
-- `Scene.open(r_object=None, offline=True, kind="place"|"model", lighting="default"|"none", materials="2022"|"legacy")`
+- `Scene.open(r_object=None, offline=True, kind="place"|"model", lighting="default"|"none", materials="2022"|"legacy", timeout=None)`
   starts `r-object scene`. The binary is the `r_object` argument, else `$R_OBJECT_BIN`, else this checkout's `target/release/r-object`, else `r-object` on
-  the PATH.
+  the PATH. `timeout` (seconds) makes a call that gets no reply in time raise `RObjectError` code `timeout`; by default a call
+  waits as long as r-object runs.
 - `Instance.new(class, parent, **props)`, plus `inst.Prop = value`, `inst.Prop`, `Destroy()`, `Clone()`,
   `FindFirstChild()`, `GetChildren()`, `GetDescendants()` and `SetAttribute()`, use Roblox's names.
 - `Vector3`, `Vector2`, `Color3`, `CFrame` (`new`, `lookAt`, `Angles`, `fromOrientation`, `*`, `Inverse`), `UDim2`,
   `Enum.X.Y` and `BrickColor.new(name)`.
 - Writes are queued and sent as one batch before the next call that needs an answer. `game.flush()` sends them now.
-- Errors raise `RObjectError` with `code`, `message`, `hint` (nearest valid name), `ref`, `property` and `index`.
+- Errors raise `RObjectError` with `code`, `message`, `hint` (nearest valid name), `ref`, `property` and `index`. A write holding
+  `nan` or an infinity raises `bad_value` at once (JSON has no form for them), and a reply that names no waiting request
+  fails the oldest one.
 
 Run:
 

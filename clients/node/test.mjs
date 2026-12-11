@@ -9,17 +9,31 @@ import os from "node:os";
 import path from "node:path";
 import { CFrame, Color3, Enum, Instance, RObjectError, Scene, Vector3, findRObject } from "./r-object-scene.mjs";
 
-/** A transport that records requests and answers them from `answer(request) -> fields | RObjectError`. */
+/** A reply line sent as it is (no id added). */
+class Raw {
+	constructor(reply) {
+		this.reply = reply;
+	}
+}
+
+/** A transport that records requests and answers them from `answer(request) -> fields | RObjectError | Raw | null` (null: no
+ * reply). `push(reply)` sends a line of its own. */
 function fakeRObject(answer = () => ({})) {
 	const sent = [];
 	let listener;
 	return {
 		sent,
 		ops: () => sent.map((request) => request.op),
+		push: (reply) => queueMicrotask(() => listener(JSON.stringify(reply))),
+		setAnswer(next) {
+			answer = next;
+		},
 		send(line) {
 			const request = JSON.parse(line);
 			sent.push(request);
 			const fields = answer(request);
+			if (fields === null) return;
+			if (fields instanceof Raw) return queueMicrotask(() => listener(JSON.stringify(fields.reply)));
 			const reply = fields instanceof RObjectError ? { id: request.id, ok: false, error: { code: fields.code, message: fields.detail, hint: fields.hint, index: fields.index } } : { ...fields, id: request.id, ok: true };
 			queueMicrotask(() => listener(JSON.stringify(reply)));
 		},
@@ -66,6 +80,72 @@ test("errors name the failing write", async () => {
 	const part = Instance.new("Part");
 	part.Colour = Color3.new(1, 0, 0);
 	await assert.rejects(game.flush(), (error) => error.code === "unknown_property" && error.hint === "Color" && error.index === 1);
+	await game.close();
+});
+
+test("NaN and infinities are refused before anything is sent", async () => {
+	const fake = fakeRObject();
+	const game = await Scene.open({ transport: fake, timeout: 10000 });
+	const part = Instance.new("Part", game.Workspace);
+	assert.throws(
+		() => {
+			part.Position = Vector3.new(NaN, 0, 0);
+		},
+		(error) => error.code === "bad_value" && error.ref === part.$ref && error.property === "Position",
+	);
+	assert.ok(!("Position" in part.$props));
+	assert.throws(() => Instance.new("Part", game.Workspace, { Size: Vector3.new(1, Infinity, 1) }), (error) => error.code === "bad_value");
+	await assert.rejects(game.render({ width: 64, height: 48, fov: NaN }), (error) => error.code === "bad_value");
+	await game.flush();
+	assert.deepEqual(fake.ops(), ["hello", "new", "batch"]);
+	assert.deepEqual(
+		fake.sent[2].ops.map((op) => op.op),
+		["create"],
+	);
+	await game.close();
+});
+
+test("a reply without an id fails the oldest call instead of leaving it waiting", async () => {
+	const fake = fakeRObject((request) => {
+		if (request.op === "get") return new Raw({ id: null, ok: false, error: { code: "bad_request", message: "a request is one JSON object a line" } });
+		if (request.op === "find") return new Raw({ error: "this worker has no find command" });
+		return {};
+	});
+	const game = await Scene.open({ transport: fake, timeout: 10000 });
+	const part = Instance.new("Part");
+	await assert.rejects(part.get("Transparency"), (error) => error.code === "bad_request" && /no id/.test(error.message));
+	await assert.rejects(game.find("Workspace.Part"), (error) => /no find command/.test(error.message));
+	fake.setAnswer(() => new Raw({ id: 999, ok: true }));
+	await assert.rejects(game.stats(), (error) => /999/.test(error.message));
+	await game.close();
+});
+
+test("a call gives up after its timeout and its late reply is dropped", async () => {
+	const held = [];
+	const fake = fakeRObject((request) => {
+		if (request.op === "get") {
+			held.push(request);
+			return null;
+		}
+		return { value: request.op };
+	});
+	const game = await Scene.open({ transport: fake, timeout: 200 });
+	const part = Instance.new("Part");
+	await assert.rejects(part.get("Transparency"), (error) => error.code === "timeout");
+	// the late reply comes first, then the next call's own: each goes where it belongs
+	fake.push({ id: held[0].id, ok: true, props: {}, defaulted: [] });
+	assert.equal((await game.stats()).value, "stats");
+	await game.close();
+});
+
+test("the camera handle reads and writes the field of view", async () => {
+	const fake = fakeRObject();
+	const game = await Scene.open({ transport: fake });
+	assert.equal(game.camera.fov, 70);
+	game.camera.fov = 50;
+	assert.equal(game.camera.fov, 50);
+	await game.flush();
+	assert.deepEqual(fake.sent.at(-1).ops, [{ op: "set", ref: "Camera", props: { FieldOfView: 50 } }]);
 	await game.close();
 });
 

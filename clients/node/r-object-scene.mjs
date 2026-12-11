@@ -345,6 +345,27 @@ export function decode(value, scene) {
 	}
 }
 
+/** A request as its JSON line. NaN and infinities have no JSON form (JSON.stringify would write null, which r-object reads as
+ * another value or refuses with an unclear error): refused here with `bad_value`, before anything is sent. */
+function toLine(request) {
+	return JSON.stringify(request, (key, value) => {
+		if (typeof value === "number" && !Number.isFinite(value)) {
+			const props = request.props ?? request.attributes;
+			const names = props && typeof props === "object" ? Object.keys(props) : [];
+			throw new RObjectError("bad_value", `${value} cannot be sent: NaN and infinite numbers have no JSON form`, { ref: request.ref, property: names.length === 1 ? names[0] : undefined });
+		}
+		return value;
+	});
+}
+
+/** A reply that answers no waiting request by its id, as the error of the oldest one waiting. */
+function unmatched(message) {
+	const error = message.error;
+	const [code, text] = error && typeof error === "object" ? [error.code ?? "io", error.message ?? ""] : ["io", error != null ? String(error) : JSON.stringify(message).slice(0, 200)];
+	const what = message.id == null ? "with no id" : `with the id ${JSON.stringify(message.id)}, which no waiting request has`;
+	return { ok: false, error: { code, message: `r-object sent a reply ${what}, taken as the answer to the oldest waiting request: ${text}` } };
+}
+
 // ------------------------------------------------------------------------------------------------ transport
 
 /** The r-object binary: $R_OBJECT_BIN, else this checkout's target/release build, else `r-object` on the PATH. */
@@ -392,12 +413,16 @@ export class StdioTransport {
 let current = null;
 
 export class Scene {
-	constructor(transport, name = "main") {
+	/** `timeout`: milliseconds a call waits for its reply before it rejects with RObjectError "timeout" (default: as long as
+	 * r-object runs). */
+	constructor(transport, name = "main", { timeout } = {}) {
 		this.transport = transport;
 		this.name = name;
+		this.timeout = timeout;
 		this.nextId = 0;
 		this.nextRef = 0;
 		this.queue = [];
+		// the requests sent and not answered yet, oldest first (a Map keeps its order)
 		this.waiting = new Map();
 		this.instances = new Map();
 		this.warnings = [];
@@ -405,19 +430,27 @@ export class Scene {
 		transport.onLine((line) => this.#receive(line));
 		transport.onClose?.(() => {
 			this.closed = true;
-			for (const [, { reject }] of this.waiting) reject(new RObjectError("io", "r-object closed its output\n" + (transport.tail?.() ?? "")));
+			for (const [, { reject, timer }] of this.waiting) {
+				clearTimeout(timer);
+				reject(new RObjectError("io", "r-object closed its output\n" + (transport.tail?.() ?? "")));
+			}
 			this.waiting.clear();
 		});
 		current = this;
 	}
 
 	/** Starts `r-object scene` and makes a new scene in it; `transport` replaces the child process (tests). */
-	static async open({ rObject, offline = true, kind = "place", lighting = "default", materials = "2022", stateDir, transport } = {}) {
-		const scene = new Scene(transport ?? new StdioTransport({ rObject, offline, stateDir }));
+	static async open({ rObject, offline = true, kind = "place", lighting = "default", materials = "2022", stateDir, transport, timeout } = {}) {
+		const scene = new Scene(transport ?? new StdioTransport({ rObject, offline, stateDir }), "main", { timeout });
 		const hello = await scene.call({ op: "hello", protocol: PROTOCOL });
 		scene.adapter = hello.adapter;
 		await scene.call({ op: "new", kind, lighting, materials });
-		if (kind === "place") scene.Workspace.$props.CurrentCamera = scene.instance("Camera", "Camera");
+		if (kind === "place") {
+			// a new place's CurrentCamera is the reserved "Camera", made with a FieldOfView of 70: no round trip to read them
+			const camera = scene.instance("Camera", "Camera");
+			camera.$props.FieldOfView = 70;
+			scene.Workspace.$props.CurrentCamera = camera;
+		}
 		return scene;
 	}
 
@@ -429,26 +462,49 @@ export class Scene {
 		} catch {
 			return;
 		}
+		if (message === null || typeof message !== "object" || Array.isArray(message)) message = { error: { code: "io", message: `a line that is not a reply: ${line.slice(0, 200)}` } };
 		if ("event" in message && !("id" in message)) {
 			if (message.event === "warning") this.warnings.push(message.message);
 			return;
 		}
-		const pending = this.waiting.get(message.id);
-		if (!pending) return;
-		this.waiting.delete(message.id);
+		// replies come in request order: one without an id, or with an id no request has, answers the oldest request still
+		// waiting, which fails with what it says rather than wait for a reply that will not come
+		let id = message.id;
+		if (!this.waiting.has(id)) {
+			const oldest = this.waiting.keys().next();
+			if (oldest.done) return;
+			id = oldest.value;
+			message = unmatched(message);
+		}
+		const pending = this.waiting.get(id);
+		this.waiting.delete(id);
+		clearTimeout(pending.timer);
+		if (pending.abandoned) return;
 		if (message.ok) pending.resolve(message);
 		else pending.reject(typeof message.error === "object" ? RObjectError.of(message.error) : new RObjectError("internal", String(message.error)));
 	}
 
 	#send(request) {
 		if (this.closed) throw new RObjectError("io", "r-object is gone\n" + (this.transport.tail?.() ?? ""));
-		const id = ++this.nextId;
+		const id = this.nextId + 1;
 		const message = { ...request, id };
 		if (this.name !== "main" && !message.scene) message.scene = this.name;
-		const reply = new Promise((resolve, reject) => this.waiting.set(id, { resolve, reject }));
+		const line = toLine(message);
+		this.nextId = id;
+		const reply = new Promise((resolve, reject) => {
+			const pending = { resolve, reject, abandoned: false, timer: undefined };
+			if (this.timeout != null) {
+				pending.timer = setTimeout(() => {
+					// kept in its place among the waiting, so the replies after it still go where they belong; its own is dropped
+					pending.abandoned = true;
+					reject(new RObjectError("timeout", `no reply from r-object in ${this.timeout} ms\n` + (this.transport.tail?.() ?? "")));
+				}, this.timeout);
+			}
+			this.waiting.set(id, pending);
+		});
 		// (a write's rejection is awaited by `call`; keep an unawaited one from being reported as unhandled)
 		reply.catch(() => {});
-		this.transport.send(JSON.stringify(message));
+		this.transport.send(line);
 		return reply;
 	}
 
@@ -460,11 +516,13 @@ export class Scene {
 	}
 
 	enqueue(op) {
+		toLine(op);
 		this.queue.push(op);
 	}
 
 	/** Sends the queued writes and `request` together; an error in the writes throws first. */
 	async call(request) {
+		toLine(request);
 		const writes = this.#sendQueue();
 		const reply = this.#send(request);
 		if (writes) await writes;
@@ -511,6 +569,9 @@ export class Scene {
 		return {
 			lookAt(eye, target) {
 				scene.Workspace.CurrentCamera.CFrame = CFrame.lookAt(eye, target);
+			},
+			get fov() {
+				return scene.Workspace.CurrentCamera.FieldOfView;
 			},
 			set fov(degrees) {
 				scene.Workspace.CurrentCamera.FieldOfView = degrees;
@@ -643,13 +704,13 @@ function makeInstance(scene, ref, className) {
 			throw new RObjectError("bad_request", `${target.className ?? "instance"} ${ref}: ${name} has not been read; use \`await inst.get(${JSON.stringify(name)})\``);
 		},
 		set(target, name, value) {
+			scene.enqueue({ op: "set", ref, props: { [name]: value ?? null } });
 			target.props[name] = value;
 			if (["Position", "Orientation", "Rotation"].includes(name)) delete target.props.CFrame;
 			if (name === "CFrame") {
 				delete target.props.Position;
 				delete target.props.Orientation;
 			}
-			scene.enqueue({ op: "set", ref, props: { [name]: value ?? null } });
 			return true;
 		},
 		has(target, name) {
@@ -665,10 +726,10 @@ export const Instance = {
 		const scene = parent?.$scene ?? current;
 		if (!scene) throw new RObjectError("bad_request", "no scene: open one with Scene.open() first");
 		const ref = scene.newRef();
+		scene.enqueue({ op: "create", class: className, ref, ...(parent ? { parent: parent.$ref } : {}), ...(Object.keys(props).length ? { props } : {}) });
 		const instance = scene.instance(ref, className);
 		Object.assign(instance.$props, { Name: className, ...props });
 		if (parent) instance.$props.Parent = parent;
-		scene.enqueue({ op: "create", class: className, ref, ...(parent ? { parent: parent.$ref } : {}), ...(Object.keys(props).length ? { props } : {}) });
 		return instance;
 	},
 };

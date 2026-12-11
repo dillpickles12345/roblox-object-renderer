@@ -18,7 +18,8 @@ from r_object_scene import CFrame, Color3, Enum, Instance, RObjectError, Scene, 
 
 
 class FakeRObject:
-	"""A transport that records requests and answers them from `answer(request) -> fields | RObjectError`."""
+	"""A transport that records requests and answers them from `answer(request) -> fields | RObjectError | Raw | None`
+	(None: no reply)."""
 
 	def __init__(self, answer=None):
 		self.sent = []
@@ -29,6 +30,11 @@ class FakeRObject:
 		request = json.loads(line)
 		self.sent.append(request)
 		fields = self.answer(request)
+		if fields is None:
+			return
+		if isinstance(fields, Raw):
+			self.replies.put(json.dumps(fields.reply))
+			return
 		if isinstance(fields, RObjectError):
 			reply = {"id": request["id"], "ok": False, "error": {"code": fields.code, "message": fields.message, "hint": fields.hint, "index": fields.index}}
 		else:
@@ -49,9 +55,16 @@ class FakeRObject:
 		return [request["op"] for request in self.sent]
 
 
-def opened(answer=None):
+class Raw:
+	"""A reply line sent as it is (no id added)."""
+
+	def __init__(self, reply):
+		self.reply = reply
+
+
+def opened(answer=None, timeout=10):
 	fake = FakeRObject(answer)
-	return Scene.open(transport=fake), fake
+	return Scene.open(transport=fake, timeout=timeout), fake
 
 
 class WireTests(unittest.TestCase):
@@ -95,6 +108,67 @@ class WireTests(unittest.TestCase):
 			game.flush()
 		self.assertEqual((caught.exception.code, caught.exception.hint, caught.exception.index), ("unknown_property", "Color", 1))
 		self.assertIn("did you mean 'Color'", str(caught.exception))
+		game.close()
+
+	def test_nan_and_infinity_are_refused_before_anything_is_sent(self):
+		game, fake = opened()
+		part = Instance.new("Part", game.Workspace)
+		with self.assertRaises(RObjectError) as caught:
+			part.Position = Vector3.new(float("nan"), 0, 0)
+		self.assertEqual((caught.exception.code, caught.exception.ref, caught.exception.property), ("bad_value", part.Ref, "Position"))
+		self.assertNotIn("Position", part._props)
+		with self.assertRaises(RObjectError) as caught:
+			Instance.new("Part", game.Workspace, Size=Vector3.new(1, float("inf"), 1))
+		self.assertEqual(caught.exception.code, "bad_value")
+		with self.assertRaises(RObjectError):
+			game.render(None, 64, 48, fov=float("nan"))
+		# only the good create went out
+		game.flush()
+		self.assertEqual(fake.ops(), ["hello", "new", "batch"])
+		self.assertEqual([op["op"] for op in fake.sent[2]["ops"]], ["create"])
+		game.close()
+
+	def test_a_reply_without_an_id_fails_the_oldest_call(self):
+		def answer(request):
+			if request["op"] == "get":
+				return Raw({"id": None, "ok": False, "error": {"code": "bad_request", "message": "a request is one JSON object a line"}})
+			if request["op"] == "find":
+				return Raw({"error": "this worker has no find command"})
+			return {}
+
+		game, _ = opened(answer)
+		part = Instance.new("Part")
+		with self.assertRaises(RObjectError) as caught:
+			part.get("Transparency")
+		self.assertEqual(caught.exception.code, "bad_request")
+		self.assertIn("no id", str(caught.exception))
+		with self.assertRaises(RObjectError) as caught:
+			game.find("Workspace.Part")
+		self.assertIn("no find command", str(caught.exception))
+		# a reply under an id no request has
+		with self.assertRaises(RObjectError) as caught:
+			game._transport.answer = lambda request: Raw({"id": 999, "ok": True})
+			game.stats()
+		self.assertIn("999", str(caught.exception))
+		game.close()
+
+	def test_a_call_gives_up_after_its_timeout_and_its_late_reply_is_dropped(self):
+		held = []
+
+		def answer(request):
+			if request["op"] == "get":
+				held.append(request)
+				return None
+			return {"value": request["op"]}
+
+		game, fake = opened(answer, timeout=0.2)
+		part = Instance.new("Part")
+		with self.assertRaises(RObjectError) as caught:
+			part.get("Transparency")
+		self.assertEqual(caught.exception.code, "timeout")
+		# the late reply comes, then the next call's own: each goes where it belongs
+		fake.replies.put(json.dumps({"id": held[0]["id"], "ok": True, "props": {}, "defaulted": []}))
+		self.assertEqual(game.stats()["value"], "stats")
 		game.close()
 
 	def test_refs_decode_to_the_same_instance(self):

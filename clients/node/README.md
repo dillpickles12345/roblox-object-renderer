@@ -17,8 +17,9 @@ await game.save("ball.rbxl");
 await game.close();
 ```
 
-- `Scene.open({ rObject, offline, kind, lighting, materials })` starts `r-object scene`. The binary is the `rObject` argument, else `$R_OBJECT_BIN`,
-  else this checkout's `target/release/r-object`, else `r-object` on the PATH.
+- `Scene.open({ rObject, offline, kind, lighting, materials, timeout })` starts `r-object scene`. The binary is the `rObject` argument, else
+  `$R_OBJECT_BIN`, else this checkout's `target/release/r-object`, else `r-object` on the PATH. `timeout` (milliseconds) makes a call
+  that gets no reply in time reject with code `timeout`; by default a call waits as long as r-object runs.
 - Instances are Proxies with Roblox's names:
   - Writes (`inst.Prop = value`) are synchronous and queued.
   - Reads are synchronous for what the client set or was told. Any other read throws an error that tells you to use
@@ -26,7 +27,8 @@ await game.close();
   - Methods: `Destroy()`, `Clone()`, `FindFirstChild()`, `GetChildren()`, `GetDescendants()` and `SetAttribute()`.
 - `Vector3`, `Vector2`, `Color3`, `CFrame` (`new`, `lookAt`, `Angles`, `fromOrientation`, `mul`, `Inverse`), `UDim2`,
   `Enum.X.Y` and `BrickColor.new(name)`.
-- Errors reject with `RObjectError` (`code`, `hint`, `ref`, `property`, `index`).
+- Errors reject with `RObjectError` (`code`, `hint`, `ref`, `property`, `index`). A write holding `NaN` or an infinity throws
+  `bad_value` at once (JSON has no form for them), and a reply that names no waiting request fails the oldest one.
 
 Run:
 
