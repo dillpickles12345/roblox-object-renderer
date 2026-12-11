@@ -352,9 +352,11 @@ KeyframeSequence in a .rbxm / .rbxmx file. As the clock moves:
   `AnimationTrack:Stop()` fades; `animate_stop` fades it out over its `fade`. With its weight under 1 the pose is
   that share of the way from rest. Tracks of a rig blend: per joint, the highest `Priority` keying it wins, and
   tracks of one priority are weighted. When a rig's last track has faded out, its joints go back to rest.
-- r-object's reading, not measured in Studio: `Cubic`, `Elastic` and `Bounce` Poses take `In` and `Out` the other way round
-  from TweenService (`In` eases as `Enum.EasingDirection.Out`), `CubicV2` the same way; `Constant` holds a Pose until
-  the next one; `Pose.Weight` (deprecated) is not read. `CurveAnimation`s are not played.
+- Pose easings as Studio 0.750 plays them (measured on a two-part rig): `Cubic` takes `In` and `Out` the other way
+  round from TweenService (`In` eases as `Enum.EasingDirection.Out`), `CubicV2` the same way; `Bounce` In and Out are
+  TweenService's, its InOut is Bounce In in both halves; `Elastic` is Penner's elastic (period 0.3, 0.45 for InOut),
+  not TweenService's; `Constant` In is the next Pose at once, Out holds the Pose until the next one, InOut changes
+  halfway. `Pose.Weight` (deprecated) is not read. `CurveAnimation`s are not played.
 
 ```json
 {"id": 1, "op": "animate", "ref": "controller", "animation": "wave", "looped": true}
@@ -463,8 +465,8 @@ Blender and other engines read. `load` of a `.gltf` or `.glb` path (or of the by
 - `scene::gltf`: a `.gltf` triangle under a scaled, turned and moved node read as a part (metres to studs, normals made,
   colour and alpha); Draco and meshopt refused, skins and animations warned about, a glow read as Neon; strips and fans.
 - `r-object-mesh` `writer`: a mesh written as `version 2.00` reads back as it was.
-- `scene::keyframes`: Poses eased as their style says (Linear, Constant, Cubic, CubicV2); a rig placing its parts along
-  a Motor6D and a Weld.
+- `scene::keyframes`: Poses eased as their style says (Linear, Constant, Cubic, CubicV2); every Pose style and direction
+  against Studio 0.750's measured joint at seven times; a rig placing its parts along a Motor6D and a Weld.
 - `crates/r-object/tests/scene_protocol.rs`: the binary over stdin, with the same scene saved and drawn by
   `r-object render --no-service`. The two PNGs are compared byte for byte, lines without `"op"` still reach the worker, and a
   line that is not JSON gets the scene protocol's reply.

@@ -9,10 +9,12 @@
 //! Transform and r-object draws Bones from their CFrame ([`super::bones`]), so a Bone's CFrame is written as its rest CFrame
 //! times Transform.
 //!
-//! r-object's own reading, not measured in Studio: a Pose's EasingStyle eases the way to the next key; `Cubic`, `Elastic`
-//! and `Bounce` take PoseEasingDirection the other way round from TweenService's EasingDirection (`In` eases as
-//! `Enum.EasingDirection.Out`), `CubicV2` the same way; `Constant` holds a key until the next. Pose.Weight (deprecated)
-//! is not read. A joint is matched by its Part1's name (a Bone by its own).
+//! A Pose's EasingStyle and EasingDirection ease the way to the next key, as Studio 0.750 plays them (a two-part rig, a
+//! two-key sequence, the joint sampled at set TimePositions, against `TweenService:GetValue`): `Cubic` takes the
+//! direction the other way round from TweenService (`In` eases as `Enum.EasingDirection.Out`), `CubicV2` the same way;
+//! `Bounce` In and Out are TweenService's, its InOut both halves Bounce In; `Elastic` is Penner's elastic (period 0.3,
+//! 0.45 for InOut), not TweenService's; `Constant` In is the next key at once, Out holds the key until the next, InOut
+//! changes halfway. Pose.Weight (deprecated) is not read. A joint is matched by its Part1's name (a Bone by its own).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -144,21 +146,47 @@ impl Sequence {
 	}
 }
 
-/// A 0..1 fraction of the way between two keys, eased as the first key says (module docs).
+/// A 0..1 fraction of the way between two keys, eased as the first key says (module docs); a key's own time is the
+/// key whatever its easing.
 fn eased(alpha: f32, style: Style, direction: &'static str) -> f32 {
+	if alpha <= 0.0 {
+		return 0.0;
+	}
+	if alpha >= 1.0 {
+		return 1.0;
+	}
 	let flipped = match direction {
 		"In" => "Out",
 		"Out" => "In",
 		other => other,
 	};
 	match style {
-		Style::Linear => alpha.clamp(0.0, 1.0),
-		Style::Constant => 0.0,
+		Style::Linear => alpha,
+		Style::Constant => match direction {
+			"In" => 1.0,
+			"Out" => 0.0,
+			_ if alpha < 0.5 => 0.0,
+			_ => 1.0,
+		},
 		Style::CubicV2 => ease(alpha, Some("Cubic"), Some(direction)),
 		Style::Cubic => ease(alpha, Some("Cubic"), Some(flipped)),
-		Style::Elastic => ease(alpha, Some("Elastic"), Some(flipped)),
-		Style::Bounce => ease(alpha, Some("Bounce"), Some(flipped)),
+		Style::Elastic => match direction {
+			"In" => elastic_in(alpha, 0.3),
+			"Out" => 1.0 - elastic_in(1.0 - alpha, 0.3),
+			_ if alpha < 0.5 => elastic_in(2.0 * alpha, 0.45) * 0.5,
+			_ => 1.0 - elastic_in(2.0 - 2.0 * alpha, 0.45) * 0.5,
+		},
+		Style::Bounce => match direction {
+			"InOut" if alpha < 0.5 => ease(2.0 * alpha, Some("Bounce"), Some("In")) * 0.5,
+			"InOut" => 0.5 + ease(2.0 * alpha - 1.0, Some("Bounce"), Some("In")) * 0.5,
+			_ => ease(alpha, Some("Bounce"), Some(direction)),
+		},
 	}
+}
+
+/// Penner's elastic ease-in of a 0..1 fraction with its period (amplitude 1), as a Pose's `Elastic` eases.
+fn elastic_in(t: f32, period: f32) -> f32 {
+	-(2f32.powf(10.0 * (t - 1.0))) * ((t - 1.0 - period / 4.0) * std::f32::consts::TAU / period).sin()
 }
 
 /// A joint between two parts of a rig.
@@ -288,7 +316,7 @@ mod tests {
 		(dom, sequence)
 	}
 
-	/// Between two keys a joint goes as the first key eases it: Linear halfway at 0.5; Constant held; Cubic In as
+	/// Between two keys a joint goes as the first key eases it: Linear halfway at 0.5; Constant Out held; Cubic In as
 	/// TweenService's Cubic Out, CubicV2 In as its Cubic In.
 	#[test]
 	fn a_joint_goes_between_keys_as_the_first_eases_it() {
@@ -306,9 +334,51 @@ mod tests {
 			let (dom, referent) = sequence(style, direction, end);
 			Vec3::from(Sequence::read(&dom, referent).unwrap().pose("Arm", time).unwrap().translation).y / 2.0
 		};
-		assert_eq!(at("Constant", "In", 0.9), 0.0);
+		assert_eq!(at("Constant", "Out", 0.9), 0.0);
 		assert!((at("Cubic", "In", 0.25) - ease(0.25, Some("Cubic"), Some("Out"))).abs() < 1e-5);
 		assert!((at("CubicV2", "In", 0.25) - 0.25f32.powi(3)).abs() < 1e-5);
+	}
+
+	/// Each Pose easing as Studio 0.750 played it: a two-part rig (a Motor6D), a two-key sequence moving the joint 10
+	/// studs with the first key's style and direction, the track held (speed 0) at each TimePosition and
+	/// Motor6D.Transform read three frames later; the fraction of the way. A turn takes the same fractions (Studio,
+	/// Constant and Elastic turning 60 degrees too).
+	#[test]
+	fn pose_easing_is_as_studio_plays_it() {
+		const TIMES: [f32; 7] = [0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9];
+		const MEASURED: [(&str, &str, [f32; 7]); 18] = [
+			("Linear", "In", [0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9]),
+			("Linear", "Out", [0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9]),
+			("Linear", "InOut", [0.1, 0.25, 0.4, 0.5, 0.6, 0.75, 0.9]),
+			("Constant", "In", [1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]),
+			("Constant", "Out", [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+			("Constant", "InOut", [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]),
+			("Cubic", "In", [0.27100, 0.57812, 0.78400, 0.87500, 0.93600, 0.98438, 0.99900]),
+			("Cubic", "Out", [0.00100, 0.01562, 0.06400, 0.12500, 0.21600, 0.42188, 0.72900]),
+			("Cubic", "InOut", [0.00400, 0.06250, 0.25600, 0.50000, 0.74400, 0.93750, 0.99600]),
+			("CubicV2", "In", [0.00100, 0.01562, 0.06400, 0.12500, 0.21600, 0.42188, 0.72900]),
+			("CubicV2", "Out", [0.27100, 0.57812, 0.78400, 0.87500, 0.93600, 0.98438, 0.99900]),
+			("CubicV2", "InOut", [0.00400, 0.06250, 0.25600, 0.50000, 0.74400, 0.93750, 0.99600]),
+			("Elastic", "In", [0.00195, -0.00552, 0.01562, -0.01562, -0.03125, 0.08839, -0.25000]),
+			("Elastic", "Out", [1.25000, 0.91161, 1.03125, 1.01562, 0.98438, 1.00552, 0.99805]),
+			("Elastic", "InOut", [0.00034, 0.01197, -0.11746, 0.50000, 1.11746, 0.98803, 0.99966]),
+			("Bounce", "In", [0.01188, 0.02734, 0.22750, 0.23438, 0.09000, 0.52734, 0.92437]),
+			("Bounce", "Out", [0.07563, 0.47266, 0.91000, 0.76562, 0.77250, 0.97266, 0.98812]),
+			("Bounce", "InOut", [0.03000, 0.11719, 0.34875, 0.50000, 0.53000, 0.61719, 0.84875]),
+		];
+		let end = Affine3A::from_rotation_translation(Quat::from_rotation_z(60f32.to_radians()), Vec3::new(10.0, 0.0, 0.0));
+		for (style, direction, measured) in MEASURED {
+			let (dom, referent) = sequence(style, direction, end);
+			let read = Sequence::read(&dom, referent).unwrap();
+			for (time, want) in TIMES.into_iter().zip(measured) {
+				let pose = read.pose("Arm", time).unwrap();
+				let (x, turned) = (pose.translation.x / 10.0, Quat::from_mat3a(&pose.matrix3).to_euler(glam::EulerRot::XYZ).2.to_degrees() / 60.0);
+				assert!((x - want).abs() < 1e-4, "{style} {direction} at {time}: {x}, Studio {want}");
+				assert!((turned - want).abs() < 1e-3, "{style} {direction} at {time}: turned {turned}, Studio {want}");
+			}
+			// a key's own time is the key
+			assert!(read.pose("Arm", 0.0).unwrap().abs_diff_eq(Affine3A::IDENTITY, 1e-6), "{style} {direction} at 0");
+		}
 	}
 
 	/// A rig places Part1 of a Motor6D at Part0 * C0 * Transform * C1:Inverse(), and what is welded to it along.
