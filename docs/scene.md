@@ -343,6 +343,12 @@ KeyframeSequence in a .rbxm / .rbxmx file. As the clock moves:
 - Each joint's offset (a Motor6D's or a Bone's `Transform`) is its Poses' CFrames interpolated at the track's time
   (`(clock - start) * speed`; looped, it wraps): position lerped, rotation slerped, eased by the earlier Pose's
   `EasingStyle` and `EasingDirection`. A joint is a Motor6D found by its Part1's name, or a Bone by its own.
+- A track played at the same clock as a `tween` is drawn a frame's step behind it, as Studio draws them: TweenService
+  steps a frame's tweens before the frame is drawn (just after `PreRender`), the Animator its tracks after it
+  (`PreAnimation`), so a scene stepped 0.5 s holds the track at 0.5 s and the tween at 0.5 s and a frame. Measured in
+  Studio 0.750 (a play-mode client): a part tweened and a rig animated 60 studs a second from one `PreRender`
+  callback, the tween ahead in 42 captures of the viewport by 1.14 studs (median; 0.85 to 2.3), while
+  `AnimationTrack.TimePosition` and the tween's own time, read by a script, agree within a millisecond.
 - The rig's parts are placed from its root part (the HumanoidRootPart, else the PrimaryPart, else a part no Motor6D
   places), which stays where it is (move it with `set` and the rig follows): a Motor6D's Part1 at
   `Part0.CFrame * C0 * Transform * C1:Inverse()`, a Weld's at `C0 * C1:Inverse()`, a WeldConstraint's where it was
