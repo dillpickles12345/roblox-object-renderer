@@ -21,6 +21,8 @@ use crate::render::camera::{Camera, CameraSpec};
 use crate::render::gpu::Gpu;
 use crate::render::{ClipKept, Renderer, ViewRequest};
 use crate::scene::edit::{Editor, Format, Kind};
+use crate::scene::keyframes::{Rig, Sequence};
+use crate::scene::playback::{LoneTween, Tween};
 use crate::scene::props;
 use crate::scene::value::{self, ValueError, Write};
 
@@ -54,6 +56,10 @@ fn keys_of(op: &str) -> Option<&'static [&'static str]> {
 		"record_frame" => &["camera", "stream", "exact", "strict"],
 		"record_stop" => &["stream"],
 		"step" => &["dt", "time"],
+		"tween" => &["ref", "props", "time", "style", "direction", "repeat", "reverses", "delay"],
+		"tween_cancel" => &["tween"],
+		"animate" => &["ref", "animation", "looped", "speed", "weight", "fade"],
+		"animate_stop" => &["track", "fade"],
 		"create" => &["class", "parent", "ref", "props", "attributes"],
 		"set" => &["ref", "props", "attributes"],
 		"get" => &["ref", "props", "all"],
@@ -67,7 +73,7 @@ fn keys_of(op: &str) -> Option<&'static [&'static str]> {
 	})
 }
 
-const OPS: [&str; 22] = ["hello", "new", "describe", "batch", "close", "stats", "release", "render", "pick", "record_start", "record_frame", "record_stop", "step", "create", "set", "get", "destroy", "clone", "find", "tree", "load", "save"];
+const OPS: [&str; 26] = ["hello", "new", "describe", "batch", "close", "stats", "release", "render", "pick", "record_start", "record_frame", "record_stop", "step", "tween", "tween_cancel", "animate", "animate_stop", "create", "set", "get", "destroy", "clone", "find", "tree", "load", "save"];
 
 /// The ops an atomic batch may hold: edits it checks whole before applying any, and reads.
 const ATOMIC_OPS: [&str; 9] = ["create", "set", "get", "destroy", "clone", "find", "tree", "describe", "stats"];
@@ -294,11 +300,25 @@ struct SceneState {
 	/// The scene's clock, seconds since its emitters, beams and stars started (`step`); none until it is first stepped:
 	/// a still, as `r-object render` draws a file without `--time`
 	time: Option<f64>,
+	/// The tweens playing (`tween`), oldest first
+	tweens: Vec<Tweening>,
+	/// The animation tracks playing (`animate`), oldest first, and the rig of each model they play on
+	tracks: Vec<Track>,
+	rigs: HashMap<Ref, Rig>,
+	/// Tweens and tracks that ended, and how: "Completed", "Cancelled" or "Stopped"
+	ended: HashMap<String, &'static str>,
+	/// The number of the last tween or track named
+	named: u64,
 }
 
 impl SceneState {
 	fn new(editor: Editor) -> Self {
-		Self { editor, refs: RefTable::default(), streams: HashMap::new(), warm: true, time: None }
+		Self { editor, refs: RefTable::default(), streams: HashMap::new(), warm: true, time: None, tweens: Vec::new(), tracks: Vec::new(), rigs: HashMap::new(), ended: HashMap::new(), named: 0 }
+	}
+
+	/// The scene's clock: 0 until it is first stepped.
+	fn clock(&self) -> f64 {
+		self.time.unwrap_or(0.0)
 	}
 
 	fn resolve(&self, name: &str) -> Result<Ref, OpError> {
@@ -907,6 +927,10 @@ impl SceneServer {
 			"record_frame" => self.record_frame(&scene, request),
 			"record_stop" => self.record_stop(&scene, request),
 			"step" => step(self.state(&scene)?, request),
+			"tween" => tween(self.state(&scene)?, request),
+			"tween_cancel" => tween_cancel(self.state(&scene)?, request),
+			"animate" => animate(self.state(&scene)?, request),
+			"animate_stop" => animate_stop(self.state(&scene)?, request),
 			"create" | "set" | "get" | "destroy" | "clone" | "find" | "tree" | "load" | "save" => {
 				let state = self.state(&scene)?;
 				match op {
@@ -1405,7 +1429,419 @@ fn step(state: &mut SceneState, request: &Value) -> OpResult {
 		_ => return Err(bad("step takes \"dt\" (seconds to move on) or \"time\" (the moment to move to)")),
 	};
 	state.time = Some(time);
+	advance(state)?;
 	Ok(json!({ "time": time }))
+}
+
+/// A tween of one instance's properties (`tween`), as `TweenService:Create(instance, TweenInfo.new(..), props):Play()` at
+/// the clock it was made at: each property stepped as a playback steps a `to` tween ([`LoneTween`]).
+struct Tweening {
+	id: String,
+	referent: Ref,
+	props: Vec<Tweened>,
+}
+
+/// One property a tween moves.
+struct Tweened {
+	/// The name it was given
+	name: String,
+	/// The property as TweenService tells tweens apart: the stored name, or a part's Position, Orientation or Rotation
+	/// (`derived`: written through the part's CFrame)
+	key: &'static str,
+	derived: bool,
+	/// Its value when the tween's first step came (`fixed`), as the playback's JSON holds it
+	from: Value,
+	fixed: bool,
+	to: Value,
+	tween: Tween,
+	lone: LoneTween,
+}
+
+impl Tweened {
+	/// How far its steps are worked out: past its end, or a minute on for one repeating for ever (worked out again later).
+	fn until(tween: &Tween, clock: f32) -> f32 {
+		let cycle = tween.duration.max(0.0) * if tween.reverses { 2.0 } else { 1.0 };
+		if tween.repeat_count < 0 {
+			clock.max(tween.at) + 60.0
+		} else {
+			tween.at + (tween.delay + cycle + 0.1) * (tween.repeat_count as f32 + 1.0) + 1.0
+		}
+	}
+
+	fn work_out(&mut self, clock: f32) {
+		self.lone = LoneTween::new(Tween { to: Some(self.to.clone()), ..self.tween.clone() }, self.from.clone(), Self::until(&self.tween, clock));
+	}
+}
+
+/// An animation track (`animate`): a KeyframeSequence played onto a model's joints from the clock it was made at.
+struct Track {
+	id: String,
+	model: Ref,
+	sequence: Arc<Sequence>,
+	start: f64,
+	speed: f64,
+	weight: f32,
+	looped: bool,
+	/// Seconds it fades in over (AnimationTrack:Play's fadeTime)
+	fade: f64,
+	/// When it stopped (`animate_stop`, or its end unlooped) and the seconds it fades out over then
+	stopped: Option<(f64, f64)>,
+}
+
+impl Track {
+	/// Its time in the sequence at `clock`, and its weight then (faded in and out); None once it has faded out.
+	fn at(&mut self, clock: f64) -> Option<(f32, f32)> {
+		let elapsed = (clock - self.start).max(0.0);
+		let length = f64::from(self.sequence.length);
+		let mut time = elapsed * self.speed;
+		if self.looped {
+			time = if length > 0.0 { time % length } else { 0.0 };
+		} else if time >= length {
+			// an unlooped track stops at its end, faded out as AnimationTrack:Stop() fades it (holding its last pose)
+			if self.stopped.is_none() && self.speed > 0.0 {
+				self.stopped = Some((self.start + length / self.speed, DEFAULT_FADE));
+			}
+			time = length;
+		}
+		let fade_in = if self.fade > 0.0 { (elapsed / self.fade).min(1.0) } else { 1.0 };
+		let fade_out = match self.stopped {
+			Some((at, fade)) if clock >= at + fade => return None,
+			Some((at, fade)) if fade > 0.0 => (1.0 - (clock - at) / fade).clamp(0.0, 1.0),
+			_ => 1.0,
+		};
+		Some((time as f32, self.weight * (fade_in * fade_out) as f32))
+	}
+}
+
+/// AnimationTrack:Play's and :Stop's fadeTime.
+const DEFAULT_FADE: f64 = 0.1;
+
+/// A request's number field, finite and at least `least`; `default` when it is not given.
+fn number_at_least(request: &Value, key: &str, least: f64, default: f64) -> Result<f64, OpError> {
+	match request.get(key) {
+		None | Some(Value::Null) => Ok(default),
+		Some(value) => value.as_f64().filter(|number| number.is_finite() && *number >= least).ok_or_else(|| bad(format!("\"{key}\" is a number, {least} or more, not {value}"))),
+	}
+}
+
+/// An item of `Enum.<enumeration>` a request names in `key` by its name (`"Quad"`, `"Enum.EasingStyle.Quad"`) or
+/// number; `default` when it names none.
+fn enum_word(request: &Value, key: &str, enumeration: &str, default: &'static str) -> Result<&'static str, OpError> {
+	let descriptor: &'static rbx_reflection::EnumDescriptor<'static> = &props::database().enums[enumeration];
+	let refuse = |given: &Value| {
+		let mut error = OpError::new("bad_value", format!("\"{key}\" is an Enum.{enumeration} item, not {given}"));
+		error.hint = given.as_str().and_then(|text| value::nearest(text, descriptor.items.keys().map(|name| name.as_ref()))).map(String::into_boxed_str);
+		error.expected = Some(format!("Enum.{enumeration}: {}", { let mut names: Vec<&str> = descriptor.items.keys().map(|name| name.as_ref()).collect(); names.sort(); names.join(", ") }).into_boxed_str());
+		error
+	};
+	match request.get(key) {
+		None | Some(Value::Null) => Ok(default),
+		Some(Value::String(text)) => {
+			let name = text.strip_prefix(&format!("Enum.{enumeration}.")).unwrap_or(text);
+			descriptor.items.get_key_value(name).map(|(name, _)| name.as_ref()).ok_or_else(|| refuse(&request[key]))
+		}
+		Some(Value::Number(number)) => number.as_u64().and_then(|number| u32::try_from(number).ok()).and_then(|number| props::enum_name(enumeration, number)).ok_or_else(|| refuse(&request[key])),
+		Some(other) => Err(refuse(other)),
+	}
+}
+
+/// A property's value as a tween goes between it (the playback's JSON form: numbers, `[x, y, z]`, a CFrame's 12
+/// numbers): what is written for `name` and whether it is a part's Position, Orientation or Rotation. A type
+/// TweenService cannot tween (text, content, sequences, BrickColor, ..) is refused.
+fn tween_value(instance: &rbx_dom_weak::Instance, name: &str) -> Result<(Value, &'static str, bool), OpError> {
+	let class = instance.class.as_str();
+	if props::is_a(instance, "BasePart") && matches!(name, "Position" | "Orientation" | "Rotation") {
+		let tagged = value::derived(instance, name, &mut |_| None).unwrap_or(Value::Null);
+		let key = match name {
+			"Position" => "Position",
+			"Orientation" => "Orientation",
+			_ => "Rotation",
+		};
+		return Ok((tagged["Vector3"].clone(), key, true));
+	}
+	let refuse = |why: &str| OpError::new("bad_value", format!("{class}.{name} cannot be tweened: {why}")).property(name).expecting("a number, bool, Vector3, Vector2, Color3, CFrame, UDim, UDim2, Rect or Enum property");
+	if matches!(name, "Name" | "Parent" | "ClassName" | "BrickColor") {
+		return Err(refuse("TweenService tweens numbers, vectors, colours, CFrames, UDims, Rects, bools and enums"));
+	}
+	let stored = match value::stored_name(class, name) {
+		Ok(Some(stored)) => stored,
+		Ok(None) => return Err(refuse("it is not stored")),
+		Err(error) => return Err(OpError::from(error).property(name)),
+	};
+	let tweenable = matches!(
+		props::get(instance, stored),
+		Some(Variant::Float32(_) | Variant::Float64(_) | Variant::Int32(_) | Variant::Int64(_) | Variant::Bool(_) | Variant::Vector3(_) | Variant::Vector2(_) | Variant::Color3(_) | Variant::Color3uint8(_) | Variant::CFrame(_) | Variant::OptionalCFrame(Some(_)) | Variant::UDim(_) | Variant::UDim2(_) | Variant::Rect(_) | Variant::Enum(_))
+	);
+	match crate::scene::playback::authored(instance, stored) {
+		Some(json) if tweenable => Ok((json, stored, false)),
+		_ => Err(refuse("TweenService tweens numbers, vectors, colours, CFrames, UDims, Rects, bools and enums")),
+	}
+}
+
+impl OpError {
+	fn expecting(mut self, what: &str) -> Self {
+		self.expected.get_or_insert_with(|| what.into());
+		self
+	}
+}
+
+/// `tween`: TweenService:Create(ref, TweenInfo.new(time, style, direction, repeat, reverses, delay), props):Play() at the
+/// scene's clock. Each property goes from its value when the tween's first step comes to the one given, stepped once a
+/// frame as `r-object render --time` steps a playback's tween; a tween of a property another tween is moving cancels that
+/// one, as TweenService does.
+fn tween(state: &mut SceneState, request: &Value) -> OpResult {
+	let name = string(request, "ref")?;
+	let referent = state.resolve(name)?;
+	let given = object(request, "props")?.filter(|props| !props.is_empty()).ok_or_else(|| bad("tween takes \"props\": each property's end value").on(name))?;
+	let duration = number_at_least(request, "time", 0.0, 1.0)?;
+	let delay = number_at_least(request, "delay", 0.0, 0.0)?;
+	let style = enum_word(request, "style", "EasingStyle", "Quad")?;
+	let direction = enum_word(request, "direction", "EasingDirection", "Out")?;
+	let repeat = match request.get("repeat") {
+		None | Some(Value::Null) => 0,
+		Some(value) => value.as_i64().filter(|count| *count >= -1 && *count <= i64::from(i32::MAX)).ok_or_else(|| bad(format!("\"repeat\" is the times played again, -1 for ever, not {value}")))? as i32,
+	};
+	let reverses = flag(request, "reverses")?;
+	let clock = state.clock() as f32;
+	let tween = Tween { at: clock, duration: duration as f32, easing: Some(style.to_string()), direction: Some(direction.to_string()), repeat_count: repeat, reverses, delay: delay as f32, ..Default::default() };
+	let instance = state.editor.document().dom.get_by_ref(referent).ok_or_else(|| OpError::new("unknown_ref", format!("no instance {name:?}")).on(name))?;
+	let class = instance.class.to_string();
+	let refs = |text: &str| state.refs.resolve(&state.editor, text);
+	let mut props = Vec::new();
+	for (property, json) in given {
+		let (from, key, derived) = tween_value(instance, property).map_err(|error| error.on(name))?;
+		// the end value converted as `set` converts it, then read back as the tween goes between them
+		let mut end = scratch(&class, Some(instance));
+		match value::convert(end.root(), property, json, &refs).map_err(|error| OpError::from(error).property(property).on(name))? {
+			Write::Props { set, clear } => {
+				let root = end.root_mut();
+				for name in clear {
+					root.properties.remove(&name);
+				}
+				root.properties.extend(set);
+			}
+			_ => return Err(bad(format!("{property} cannot be tweened")).property(property).on(name)),
+		}
+		let (to, _, _) = tween_value(end.root(), property).map_err(|error| error.on(name))?;
+		let mut tweened = Tweened { name: property.clone(), key, derived, from, fixed: delay <= 0.0, to, tween: tween.clone(), lone: LoneTween::new(Tween::default(), Value::Null, 0.0) };
+		tweened.work_out(clock);
+		props.push(tweened);
+	}
+	// a newer tween of a property takes it: the older tween is cancelled
+	let keys: HashSet<&str> = props.iter().map(|prop| prop.key).collect();
+	let SceneState { tweens, ended, .. } = state;
+	tweens.retain(|older| {
+		let taken = older.referent == referent && older.props.iter().any(|prop| keys.contains(prop.key));
+		if taken {
+			ended.insert(older.id.clone(), "Cancelled");
+		}
+		!taken
+	});
+	state.named += 1;
+	let id = format!("tween:{}", state.named);
+	state.tweens.push(Tweening { id: id.clone(), referent, props });
+	advance(state)?;
+	Ok(json!({ "tween": id }))
+}
+
+/// `tween_cancel`: stops a tween where it is (TweenBase:Cancel); its properties keep the values it last wrote. The reply
+/// says how it ended: "Cancelled", or "Completed" for one that had already finished.
+fn tween_cancel(state: &mut SceneState, request: &Value) -> OpResult {
+	let id = string(request, "tween")?;
+	if let Some(index) = state.tweens.iter().position(|tween| tween.id == id) {
+		state.tweens.remove(index);
+		state.ended.insert(id.to_string(), "Cancelled");
+	}
+	match state.ended.get(id) {
+		Some(how) => Ok(json!({ "state": how })),
+		None => Err(OpError::new("unknown_ref", format!("no tween {id:?}")).on(id)),
+	}
+}
+
+/// `animate`: plays a KeyframeSequence (a ref in the scene, or the first one in a .rbxm / .rbxmx file) onto the joints of
+/// a model (named by the model, or its Humanoid, AnimationController or Animator) from the scene's clock, as
+/// AnimationTrack:Play(fade, weight, speed) does.
+fn animate(state: &mut SceneState, request: &Value) -> OpResult {
+	let name = string(request, "ref")?;
+	let referent = state.resolve(name)?;
+	let dom = &state.editor.document().dom;
+	let instance = dom.get_by_ref(referent).ok_or_else(|| OpError::new("unknown_ref", format!("no instance {name:?}")).on(name))?;
+	let parent_of = |referent: Ref| dom.get_by_ref(referent).map_or(Ref::none(), |instance| instance.parent());
+	let model = match instance.class.as_str() {
+		"Humanoid" | "AnimationController" => parent_of(referent),
+		"Animator" => parent_of(parent_of(referent)),
+		_ => referent,
+	};
+	if !dom.get_by_ref(model).is_some_and(|model| props::is_a(model, "Model")) || is_service(&state.editor, model) {
+		return Err(bad(format!("animate plays on a Model, or its Humanoid, AnimationController or Animator, not {name} (a {})", instance.class)).on(name));
+	}
+	let animation = string(request, "animation")?;
+	let sequence = match state.refs.resolve(&state.editor, animation) {
+		Some(sequence) => Sequence::read(dom, sequence).map_err(|error| OpError::new("bad_value", format!("{animation}: {error:#}")).on(animation))?,
+		None if animation.ends_with(".rbxm") || animation.ends_with(".rbxmx") || animation.contains(['/', '\\']) => {
+			let bytes = std::fs::read(animation).map_err(|error| OpError::new("io", format!("reading {animation}: {error}")))?;
+			let file = crate::scene::edit::read(&bytes).map_err(|error| OpError::new("load_failed", format!("{animation}: {error:#}")))?;
+			let found = file.dom.descendants().find(|instance| instance.class == "KeyframeSequence").map(|instance| instance.referent()).ok_or_else(|| OpError::new("bad_value", format!("{animation} holds no KeyframeSequence")))?;
+			Sequence::read(&file.dom, found).map_err(|error| OpError::new("bad_value", format!("{animation}: {error:#}")))?
+		}
+		None => return Err(OpError::new("unknown_ref", format!("no instance {animation:?} (a KeyframeSequence's ref, or a .rbxm / .rbxmx path)")).on(animation)),
+	};
+	let looped = match request.get("looped") {
+		None | Some(Value::Null) => sequence.looped,
+		Some(_) => flag(request, "looped")?,
+	};
+	let speed = number_at_least(request, "speed", 0.0, 1.0)?;
+	let weight = number_at_least(request, "weight", 0.0, 1.0)? as f32;
+	let fade = number_at_least(request, "fade", 0.0, DEFAULT_FADE)?;
+	if let std::collections::hash_map::Entry::Vacant(entry) = state.rigs.entry(model) {
+		entry.insert(Rig::of(dom, model).map_err(|error| bad(format!("{name}: {error:#}")).on(name))?);
+	}
+	let length = sequence.length;
+	state.named += 1;
+	let id = format!("track:{}", state.named);
+	let start = state.clock();
+	state.tracks.push(Track { id: id.clone(), model, sequence: Arc::new(sequence), start, speed, weight, looped, fade, stopped: None });
+	advance(state)?;
+	Ok(json!({ "track": id, "length": length, "looped": looped }))
+}
+
+/// `animate_stop`: AnimationTrack:Stop(fade): the track fades out from the scene's clock over `fade` seconds (0.1).
+fn animate_stop(state: &mut SceneState, request: &Value) -> OpResult {
+	let id = string(request, "track")?;
+	let fade = number_at_least(request, "fade", 0.0, DEFAULT_FADE)?;
+	let clock = state.clock();
+	match state.tracks.iter_mut().find(|track| track.id == id) {
+		Some(track) => {
+			if track.stopped.is_none_or(|(at, old)| clock + fade < at + old) {
+				track.stopped = Some((clock, fade));
+			}
+		}
+		None if state.ended.contains_key(id) => {}
+		None => return Err(OpError::new("unknown_ref", format!("no track {id:?}")).on(id)),
+	}
+	advance(state)?;
+	Ok(json!({ "state": if state.tracks.iter().any(|track| track.id == id) { "Stopping" } else { "Stopped" } }))
+}
+
+/// Writes what the tweens and the animation tracks make of the scene at its clock: each tween's properties, and each
+/// animated model's parts and Bones posed by its tracks (the highest priority keying a joint wins, tracks of one
+/// priority blended by weight, a weight under 1 in all towards the rest pose). Tweens and tracks that ended, or whose
+/// instance is gone, are dropped; a model whose last track ended is put back at rest.
+fn advance(state: &mut SceneState) -> Result<(), OpError> {
+	let clock = state.clock();
+	let internal = |error: anyhow::Error| OpError::new("internal", format!("{error:#}"));
+	let mut tweens = std::mem::take(&mut state.tweens);
+	tweens.retain_mut(|tweening| {
+		let alive = state.editor.document().dom.get_by_ref(tweening.referent).is_some() && !state.editor.is_destroyed(tweening.referent);
+		if !alive {
+			state.ended.insert(tweening.id.clone(), "Cancelled");
+		}
+		alive
+	});
+	for tweening in &mut tweens {
+		let mut done = true;
+		for prop in &mut tweening.props {
+			if clock as f32 > prop.lone.until() - 1.0 {
+				prop.work_out(clock as f32);
+			}
+			let Some(mut value) = prop.lone.at(clock as f32) else {
+				done = false;
+				continue;
+			};
+			if !prop.fixed {
+				// a delayed tween goes from the value the property has when its delay ends
+				prop.fixed = true;
+				let instance = state.editor.document().dom.get_by_ref(tweening.referent).expect("alive");
+				let (now, _, _) = tween_value(instance, &prop.name)?;
+				if now != prop.from {
+					prop.from = now;
+					prop.work_out(clock as f32);
+					value = prop.lone.at(clock as f32).unwrap_or(value);
+				}
+			}
+			let instance = state.editor.document().dom.get_by_ref(tweening.referent).expect("alive");
+			if prop.derived {
+				let write = value::convert(instance, &prop.name, &value, &|_| None)?;
+				apply(&mut state.editor, tweening.referent, vec![write], Vec::new())?;
+			} else {
+				let existing = props::get(instance, prop.key).cloned();
+				let converted = value::limited(prop.key, crate::scene::playback::variant(&value, existing.as_ref()).map_err(internal)?);
+				state.editor.set(tweening.referent, rbx_dom_weak::ustr(prop.key), converted).map_err(internal)?;
+			}
+			done &= prop.lone.ended().is_some_and(|end| clock as f32 >= end - 1e-6);
+		}
+		if done {
+			state.ended.insert(tweening.id.clone(), "Completed");
+		}
+	}
+	tweens.retain(|tweening| !state.ended.contains_key(&tweening.id));
+	state.tweens = tweens;
+	// the animated models: each one's joints' offsets from its tracks, its parts placed from its root along them
+	let mut models: Vec<Ref> = Vec::new();
+	for model in state.tracks.iter().map(|track| track.model).chain(state.rigs.keys().copied()) {
+		if !models.contains(&model) {
+			models.push(model);
+		}
+	}
+	for model in models {
+		let gone = state.editor.document().dom.get_by_ref(model).is_none() || state.editor.is_destroyed(model);
+		let mut by_joint: HashMap<String, Vec<(u32, f32, glam::Affine3A)>> = HashMap::new();
+		let mut tracks: Vec<&mut Track> = state.tracks.iter_mut().filter(|track| track.model == model).collect();
+		let mut finished = Vec::new();
+		for track in tracks.iter_mut() {
+			match track.at(clock) {
+				Some(_) if gone => finished.push(track.id.clone()),
+				Some((time, weight)) => {
+					if weight <= 0.0 {
+						continue;
+					}
+					let sequence = &track.sequence;
+					for joint in sequence.joints() {
+						if let Some(pose) = sequence.pose(joint, time) {
+							by_joint.entry(joint.to_string()).or_default().push((sequence.priority, weight, pose));
+						}
+					}
+				}
+				None => finished.push(track.id.clone()),
+			}
+		}
+		let mut transforms: HashMap<String, glam::Affine3A> = HashMap::new();
+		for (joint, poses) in by_joint {
+			let top = poses.iter().map(|(priority, ..)| *priority).max().unwrap_or(0);
+			let (mut blended, mut total) = (glam::Affine3A::IDENTITY, 0.0f32);
+			for &(_, weight, pose) in poses.iter().filter(|(priority, ..)| *priority == top) {
+				total += weight;
+				blended = crate::scene::playback::between(&blended, &pose, weight / total);
+			}
+			if total < 1.0 {
+				blended = crate::scene::playback::between(&glam::Affine3A::IDENTITY, &blended, total);
+			}
+			transforms.insert(joint, blended);
+		}
+		drop(tracks);
+		let any_left = state.tracks.iter().any(|track| track.model == model && !finished.contains(&track.id));
+		for id in finished {
+			state.ended.insert(id, "Stopped");
+		}
+		state.tracks.retain(|track| !state.ended.contains_key(&track.id));
+		if gone {
+			state.rigs.remove(&model);
+			continue;
+		}
+		let rig = &state.rigs[&model];
+		let root = state.editor.document().dom.get_by_ref(rig.root).and_then(|part| props::cframe(part, "CFrame")).unwrap_or(glam::Affine3A::IDENTITY);
+		let mut writes: Vec<(Ref, glam::Affine3A)> = rig.place(root, &transforms);
+		writes.extend(rig.bones.iter().map(|(bone, name, rest)| (*bone, *rest * transforms.get(name).copied().unwrap_or(glam::Affine3A::IDENTITY))));
+		for (referent, cframe) in writes {
+			if state.editor.document().dom.get_by_ref(referent).is_some() {
+				state.editor.set(referent, rbx_dom_weak::ustr("CFrame"), Variant::CFrame(crate::scene::build::cframe(cframe))).map_err(internal)?;
+			}
+		}
+		if !any_left {
+			state.rigs.remove(&model);
+		}
+	}
+	Ok(())
 }
 
 impl Drop for SceneServer {
@@ -2522,6 +2958,254 @@ mod tests {
 			frames.push(api);
 		}
 		assert!(frames[0] != frames[1], "the particles moved between 0.5 and 1 s");
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A number property of an instance, read through `get`.
+	fn number(server: &mut SceneServer, reference: &str, name: &str) -> f64 {
+		let props = ok(server, json!({"op": "get", "ref": reference, "props": [name]}))["props"].clone();
+		props[name].as_object().and_then(|tagged| tagged.values().next()).and_then(Value::as_f64).unwrap()
+	}
+
+	/// A part's position, read through `get`.
+	fn position(server: &mut SceneServer, reference: &str) -> [f64; 3] {
+		let props = ok(server, json!({"op": "get", "ref": reference, "props": ["Position"]}))["props"].clone();
+		let at = |index: usize| props["Position"]["Vector3"][index].as_f64().unwrap();
+		[at(0), at(1), at(2)]
+	}
+
+	/// A tween moves its properties as TweenService does, by its easing (Linear, Quad Out, Sine InOut, Bounce Out against
+	/// their formulas), from the frame it is played in, which draws it one frame's step (1/60 s) in, as a Roblox client
+	/// draws it; it completes, reverses and repeats; a newer tween of a property cancels the older; a delayed one goes from
+	/// the value the property has when its delay ends; errors name what is wrong.
+	#[test]
+	fn tweens_move_properties_as_tweenservice_does() {
+		let (mut server, dir) = server("tween");
+		red_and_blue(&mut server, "place");
+		let frame = 1.0 / 60.0;
+		let close = |a: f64, b: f64, what: &str| assert!((a - b).abs() < 2e-4, "{what}: {a} is not {b}");
+		// Linear, played on a still scene: at the clock's 0
+		let reply = ok(&mut server, json!({"op": "tween", "ref": "red", "props": {"Transparency": 1}, "time": 2, "style": "Linear"}));
+		assert_eq!(reply["tween"], json!("tween:1"));
+		close(number(&mut server, "red", "Transparency"), frame / 2.0, "the frame it is played in");
+		for time in [0.5, 1.0, 1.5] {
+			ok(&mut server, json!({"op": "step", "time": time}));
+			close(number(&mut server, "red", "Transparency"), (time + frame) / 2.0, "Linear");
+		}
+		ok(&mut server, json!({"op": "step", "time": 3}));
+		assert_eq!(number(&mut server, "red", "Transparency"), 1.0);
+		assert_eq!(ok(&mut server, json!({"op": "tween_cancel", "tween": "tween:1"}))["state"], json!("Completed"));
+		// Quad Out of a part's Position (its rotation kept), played at 3 s: the frame before is its origin
+		ok(&mut server, json!({"op": "set", "ref": "ball", "props": {"Orientation": [0, 90, 0]}}));
+		ok(&mut server, json!({"op": "tween", "ref": "ball", "props": {"Position": [3, 5, 0]}, "time": 1, "style": "Enum.EasingStyle.Quad", "direction": "Out"}));
+		let origin = 3.0 - frame;
+		for time in [3.25, 3.5, 3.9] {
+			ok(&mut server, json!({"op": "step", "time": time}));
+			let alpha: f64 = (time - origin) / 1.0;
+			let eased = 1.0 - (1.0 - alpha) * (1.0 - alpha);
+			let at = position(&mut server, "ball");
+			close(at[1], 1.0 + 4.0 * eased, "Quad Out");
+			close(at[0], 3.0, "x");
+		}
+		let orientation = ok(&mut server, json!({"op": "get", "ref": "ball", "props": ["Orientation"]}))["props"]["Orientation"]["Vector3"][1].as_f64().unwrap();
+		close(orientation, 90.0, "the rotation kept");
+		// Sine InOut and Bounce Out, two properties of one tween
+		ok(&mut server, json!({"op": "step", "time": 5}));
+		ok(&mut server, json!({"op": "tween", "ref": "red", "props": {"Transparency": 0, "Reflectance": 1}, "time": 1, "style": "Sine", "direction": "InOut"}));
+		ok(&mut server, json!({"op": "step", "time": 5.3}));
+		let alpha: f64 = 0.3 + frame;
+		close(number(&mut server, "red", "Transparency"), 1.0 + (0.0 - 1.0) * (-((std::f64::consts::PI * alpha).cos() - 1.0) / 2.0), "Sine InOut");
+		close(number(&mut server, "red", "Reflectance"), -((std::f64::consts::PI * alpha).cos() - 1.0) / 2.0, "Sine InOut");
+		ok(&mut server, json!({"op": "tween", "ref": "red", "props": {"Reflectance": 0}, "time": 1, "style": "Bounce"}));
+		// the newer tween took Reflectance: the older is cancelled, its Transparency where it was
+		let held = number(&mut server, "red", "Transparency");
+		ok(&mut server, json!({"op": "step", "time": 5.6}));
+		assert_eq!(number(&mut server, "red", "Transparency"), held);
+		assert_eq!(ok(&mut server, json!({"op": "tween_cancel", "tween": "tween:3"}))["state"], json!("Cancelled"));
+		let bounce = |t: f64| {
+			let (n, d) = (7.5625, 2.75);
+			if t < 1.0 / d {
+				n * t * t
+			} else if t < 2.0 / d {
+				n * (t - 1.5 / d).powi(2) + 0.75
+			} else if t < 2.5 / d {
+				n * (t - 2.25 / d).powi(2) + 0.9375
+			} else {
+				n * (t - 2.625 / d).powi(2) + 0.984375
+			}
+		};
+		let from = -((std::f64::consts::PI * alpha).cos() - 1.0) / 2.0;
+		close(number(&mut server, "red", "Reflectance"), from * (1.0 - bounce(0.3 + frame)), "Bounce Out");
+		// reverses and repeats: back where it started at the end of its two iterations
+		ok(&mut server, json!({"op": "step", "time": 10}));
+		ok(&mut server, json!({"op": "tween", "ref": "ball", "props": {"Size": [4, 4, 4]}, "time": 0.5, "style": "Linear", "reverses": true, "repeat": 1}));
+		ok(&mut server, json!({"op": "step", "time": 10.5 - frame}));
+		close(number(&mut server, "ball", "Transparency"), 0.0, "untouched");
+		let size = ok(&mut server, json!({"op": "get", "ref": "ball", "props": ["Size"]}))["props"]["Size"]["Vector3"][0].as_f64().unwrap();
+		close(size, 4.0, "the turn");
+		ok(&mut server, json!({"op": "step", "time": 12.5}));
+		let size = ok(&mut server, json!({"op": "get", "ref": "ball", "props": ["Size"]}))["props"]["Size"]["Vector3"][0].as_f64().unwrap();
+		close(size, 2.0, "back");
+		assert_eq!(ok(&mut server, json!({"op": "tween_cancel", "tween": "tween:5"}))["state"], json!("Completed"));
+		// a delay: nothing moves until it ends, and the tween goes from what the property is then
+		ok(&mut server, json!({"op": "tween", "ref": "red", "props": {"Transparency": 1}, "time": 1, "style": "Linear", "delay": 0.5}));
+		ok(&mut server, json!({"op": "step", "time": 12.75}));
+		assert_eq!(number(&mut server, "red", "Transparency"), held);
+		ok(&mut server, json!({"op": "set", "ref": "red", "props": {"Transparency": 0.5}}));
+		ok(&mut server, json!({"op": "step", "time": 13.5}));
+		let now = number(&mut server, "red", "Transparency");
+		assert!(now > 0.5 && now < 0.8, "from 0.5, half way: {now}");
+		// a tween of a destroyed instance is cancelled
+		ok(&mut server, json!({"op": "destroy", "ref": "red"}));
+		ok(&mut server, json!({"op": "step", "dt": 0.1}));
+		assert_eq!(ok(&mut server, json!({"op": "tween_cancel", "tween": "tween:6"}))["state"], json!("Cancelled"));
+		// errors
+		let error = ask(&mut server, json!({"op": "tween", "ref": "ball", "props": {"Transparency": 1}, "style": "Quadd"}));
+		assert_eq!((error["error"]["code"].as_str(), error["error"]["hint"].as_str()), (Some("bad_value"), Some("Quad")));
+		assert_eq!(code(&mut server, json!({"op": "tween", "ref": "ball", "props": {"Name": "x"}})), "bad_value");
+		assert_eq!(code(&mut server, json!({"op": "tween", "ref": "ball", "props": {"BrickColor": "Bright red"}})), "bad_value");
+		assert_eq!(code(&mut server, json!({"op": "tween", "ref": "ball", "props": {"Colour": [1, 0, 0]}})), "unknown_property");
+		assert_eq!(code(&mut server, json!({"op": "tween", "ref": "ball", "props": {"Transparency": "x"}})), "bad_value");
+		assert_eq!(code(&mut server, json!({"op": "tween", "ref": "ball", "props": {}})), "bad_request");
+		assert_eq!(code(&mut server, json!({"op": "tween", "ref": "ball", "props": {"Transparency": 1}, "repeat": -2})), "bad_request");
+		assert_eq!(code(&mut server, json!({"op": "tween", "ref": "nope", "props": {"Transparency": 1}})), "unknown_ref");
+		assert_eq!(code(&mut server, json!({"op": "tween_cancel", "tween": "tween:99"})), "unknown_ref");
+		assert_eq!(code(&mut server, json!({"op": "batch", "atomic": true, "ops": [{"op": "tween", "ref": "ball", "props": {"Transparency": 1}}]})), "bad_request");
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A tween of a field of view that overshoots its end (Back Out) is held in Roblox's 1-120 degrees on the way, as
+	/// a set of it is.
+	#[test]
+	fn a_tweened_field_of_view_stays_in_robloxs_range() {
+		let (mut server, dir) = server("tween-fov");
+		red_and_blue(&mut server, "place");
+		ok(&mut server, json!({"op": "set", "ref": "Camera", "props": {"FieldOfView": 70}}));
+		ok(&mut server, json!({"op": "tween", "ref": "Camera", "props": {"FieldOfView": 120}, "time": 1, "style": "Back", "direction": "Out"}));
+		let mut highest: f64 = 0.0;
+		for step in 1..=12 {
+			ok(&mut server, json!({"op": "step", "time": step as f64 / 12.0}));
+			let fov = number(&mut server, "Camera", "FieldOfView");
+			assert!((1.0..=120.0).contains(&fov), "at step {step}: {fov}");
+			highest = highest.max(fov);
+		}
+		// Back Out passes its end on the way: held at the limit there
+		assert_eq!(highest, 120.0);
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A tweened scene stepped to a moment draws, pixel for pixel, what `r-object render --time` draws of the scene saved
+	/// before the tweens with the same tweens in its playback (`to` tweens played at the same clock).
+	#[test]
+	fn a_tweened_scene_draws_what_r_object_render_draws_of_its_playback() {
+		let (mut server, dir) = drawing("tweened");
+		red_and_blue(&mut server, "place");
+		let spec = look();
+		ok(&mut server, json!({"op": "set", "ref": "Camera", "props": {"CFrame": components(&spec), "FieldOfView": 70}}));
+		let file = dir.join("before.rbxl");
+		ok(&mut server, json!({"op": "save", "path": file}));
+		let cframe = [-3.0, 2.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+		ok(&mut server, json!({"op": "tween", "ref": "ball", "props": {"Size": [3, 3, 3], "Color": [1, 1, 0], "CFrame": cframe}, "time": 1, "style": "Quad", "direction": "Out"}));
+		ok(&mut server, json!({"op": "tween", "ref": "red", "props": {"Transparency": 0.8}, "time": 0.5, "style": "Sine", "direction": "InOut", "reverses": true, "repeat": 1, "delay": 0.25}));
+		let quad = |target: &str, property: &str, to: Value| json!({"target": target, "property": property, "to": to, "at": 0, "duration": 1, "easing": "Quad", "direction": "Out"});
+		let tweens = json!([
+			quad("Workspace.Ball", "Size", json!([3, 3, 3])),
+			quad("Workspace.Ball", "Color", json!([1, 1, 0])),
+			quad("Workspace.Ball", "CFrame", json!(cframe)),
+			{"target": "Workspace.Red", "property": "Transparency", "to": 0.8, "at": 0, "duration": 0.5, "easing": "Sine", "direction": "InOut", "reverses": true, "repeatCount": 1, "delay": 0.25},
+		]);
+		let (width, height) = (96, 72);
+		let view = ViewRequest { width, height, camera: spec, ..Default::default() };
+		let mut frames = Vec::new();
+		for time in [0.5f32, 1.25] {
+			ok(&mut server, json!({"op": "step", "time": time}));
+			let reply = ok(&mut server, json!({"op": "render", "view": {"width": width, "height": height}, "out": {"file": dir.join(format!("api-{time}.png"))}}));
+			let mut job = json!({
+				"input": file,
+				"out": dir.join(format!("job-{time}")),
+				"views": [serde_json::to_value(crate::job::NamedView { name: "render".into(), view: view.clone() }).unwrap()],
+				"relativeTo": std::env::current_dir().unwrap(),
+			});
+			job["playback"] = json!({ "time": time, "tweens": tweens });
+			let job: crate::job::Job = serde_json::from_value(job).unwrap();
+			let result = crate::job::run(server.renderer.as_ref().unwrap(), &crate::job::SceneCache::default(), &job).unwrap();
+			let reference = crate::output::decode_png(result.views[0].file.as_ref().unwrap()).unwrap().2;
+			let api = pixels(&reply);
+			assert!(api == reference, "at {time} s the API's frame differs from r-object render --time's ({} of {} bytes)", api.iter().zip(&reference).filter(|(x, y)| x != y).count(), api.len());
+			frames.push(api);
+		}
+		assert!(frames[0] != frames[1], "the tweens moved between 0.5 and 1.25 s");
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A rig built in code (a root part, an arm, a Motor6D) and a two-keyframe KeyframeSequence: `animate` poses the arm
+	/// at Part0 * C0 * Transform * C1:Inverse(), Transform the keys' interpolation at the track's time, faded in over 0.1
+	/// s; the arm follows its root; the track fades out at its end and the arm is back at rest; a looped, faster track;
+	/// `animate_stop`.
+	#[test]
+	fn an_animation_poses_a_rig_built_in_code() {
+		use glam::Affine3A;
+		let (mut server, dir) = server("animate");
+		ok(&mut server, json!({"op": "create", "class": "Model", "ref": "rig", "props": {"Name": "Rig"}}));
+		ok(&mut server, json!({"op": "create", "class": "Part", "parent": "rig", "ref": "root", "props": {"Name": "Root", "Anchored": true, "Size": [2, 2, 2], "Position": [0, 5, 0]}}));
+		ok(&mut server, json!({"op": "create", "class": "Part", "parent": "rig", "ref": "arm", "props": {"Name": "Arm", "Size": [1, 3, 1]}}));
+		ok(&mut server, json!({"op": "create", "class": "Motor6D", "parent": "root", "props": {"Part0": "root", "Part1": "arm", "C0": [1, 0, 0], "C1": [0, 1.5, 0]}}));
+		ok(&mut server, json!({"op": "create", "class": "AnimationController", "parent": "rig", "ref": "controller"}));
+		ok(&mut server, json!({"op": "create", "class": "KeyframeSequence", "parent": "rig", "ref": "wave", "props": {"Loop": false}}));
+		// a quarter turn about Z at 1 s
+		let turn = [0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+		for (index, (time, cframe)) in [(0.0, [0.0, 0.0, 0.0]), (1.0, [0.0; 3])].into_iter().enumerate() {
+			ok(&mut server, json!({"op": "create", "class": "Keyframe", "parent": "wave", "ref": format!("key{index}"), "props": {"Time": time}}));
+			ok(&mut server, json!({"op": "create", "class": "Pose", "parent": format!("key{index}"), "ref": format!("rootpose{index}"), "props": {"Name": "Root", "CFrame": cframe}}));
+			let pose = if index == 0 { json!([0, 0, 0]) } else { json!(turn) };
+			ok(&mut server, json!({"op": "create", "class": "Pose", "parent": format!("rootpose{index}"), "props": {"Name": "Arm", "CFrame": pose, "EasingStyle": "Linear"}}));
+		}
+		let arm = |server: &mut SceneServer| -> Affine3A {
+			let props = ok(server, json!({"op": "get", "ref": "arm", "props": ["CFrame"]}))["props"].clone();
+			let cframe: rbx_dom_weak::types::CFrame = match serde_json::from_value::<Variant>(props["CFrame"].clone()).unwrap() {
+				Variant::CFrame(cframe) => cframe,
+				other => panic!("{other:?}"),
+			};
+			props::to_affine(&cframe)
+		};
+		let (c0, c1) = (Affine3A::from_translation(glam::Vec3::new(1.0, 0.0, 0.0)), Affine3A::from_translation(glam::Vec3::new(0.0, 1.5, 0.0)));
+		let posed = |root: f32, angle: f32| Affine3A::from_translation(glam::Vec3::new(0.0, root, 0.0)) * c0 * Affine3A::from_rotation_z(angle) * c1.inverse();
+		let near = |a: Affine3A, b: Affine3A, what: &str| assert!(a.abs_diff_eq(b, 1e-4), "{what}: {a:?} is not {b:?}");
+		let quarter = std::f32::consts::FRAC_PI_2;
+		let reply = ok(&mut server, json!({"op": "animate", "ref": "controller", "animation": "wave"}));
+		assert_eq!((reply["track"].as_str(), reply["length"].as_f64(), reply["looped"].as_bool()), (Some("track:1"), Some(1.0), Some(false)));
+		// played at 0 with its weight 0 (AnimationTrack:Play fades in over 0.1 s): at rest
+		near(arm(&mut server), posed(5.0, 0.0), "at rest");
+		// half faded in, at 0.05 s of the keys: half of their 4.5 degrees
+		ok(&mut server, json!({"op": "step", "time": 0.05}));
+		near(arm(&mut server), posed(5.0, quarter * 0.05 * 0.5), "fading in");
+		// t = 0.5: half way between the keys
+		ok(&mut server, json!({"op": "step", "time": 0.5}));
+		near(arm(&mut server), posed(5.0, quarter * 0.5), "half way");
+		// the arm follows its root
+		ok(&mut server, json!({"op": "set", "ref": "root", "props": {"Position": [0, 10, 0]}}));
+		ok(&mut server, json!({"op": "step", "time": 0.75}));
+		near(arm(&mut server), posed(10.0, quarter * 0.75), "with the root");
+		// at its end (1 s) it holds the last key and fades out over 0.1 s, then the arm is back at rest
+		ok(&mut server, json!({"op": "step", "time": 1.05}));
+		near(arm(&mut server), posed(10.0, quarter * 0.5), "fading out");
+		ok(&mut server, json!({"op": "step", "time": 1.2}));
+		near(arm(&mut server), posed(10.0, 0.0), "back at rest");
+		assert_eq!(ok(&mut server, json!({"op": "animate_stop", "track": "track:1"}))["state"], json!("Stopped"));
+		// looped, twice as fast, named by the model, no fade: 0.75 s in is 1.5 s of keys, 0.5 s into its second loop
+		let reply = ok(&mut server, json!({"op": "animate", "ref": "rig", "animation": "wave", "looped": true, "speed": 2, "fade": 0}));
+		ok(&mut server, json!({"op": "step", "dt": 0.75}));
+		near(arm(&mut server), posed(10.0, quarter * 0.5), "looped");
+		let track = reply["track"].as_str().unwrap();
+		assert_eq!(ok(&mut server, json!({"op": "animate_stop", "track": track, "fade": 0}))["state"], json!("Stopped"));
+		near(arm(&mut server), posed(10.0, 0.0), "stopped");
+		// errors
+		assert_eq!(code(&mut server, json!({"op": "animate", "ref": "arm", "animation": "wave"})), "bad_request");
+		assert_eq!(code(&mut server, json!({"op": "animate", "ref": "rig", "animation": "nope"})), "unknown_ref");
+		assert_eq!(code(&mut server, json!({"op": "animate", "ref": "rig", "animation": "arm"})), "bad_value");
+		assert_eq!(code(&mut server, json!({"op": "animate", "ref": "rig", "animation": "missing.rbxm"})), "io");
+		assert_eq!(code(&mut server, json!({"op": "animate_stop", "track": "track:99"})), "unknown_ref");
+		assert_eq!(code(&mut server, json!({"op": "animate", "ref": "rig", "animation": "wave", "speed": -1})), "bad_request");
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

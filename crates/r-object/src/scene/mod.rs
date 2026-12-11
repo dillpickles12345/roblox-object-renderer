@@ -16,6 +16,7 @@ pub mod environment;
 pub mod extract;
 pub mod follow;
 pub mod guis;
+pub(crate) mod keyframes;
 pub mod legacy;
 pub mod live;
 pub mod load;

@@ -179,6 +179,10 @@ Some names are **derived**: they are not stored but converted on the way in and 
 | `record_frame` | `camera`, `stream`, `exact`, `strict` | as `render`, without an image |
 | `record_stop` | `stream` | `file`, `frames`, `duration` (seconds), `fps`, `width`, `height`, `encoder` |
 | `step` | `dt` (seconds on) or `time` (the moment) | `time` |
+| `tween` | `ref`, `props` (each property's end value), `time` (1), `style` (`Quad`), `direction` (`Out`), `repeat` (0; -1 for ever), `reverses`, `delay` (0) | `tween` (its name: `"tween:1"`) |
+| `tween_cancel` | `tween` | `state`: `Cancelled`, or `Completed` for one that had finished |
+| `animate` | `ref` (a Model, or its Humanoid, AnimationController or Animator), `animation` (a KeyframeSequence's ref, or a .rbxm / .rbxmx path), `looped` (the sequence's Loop), `speed` (1), `weight` (1), `fade` (0.1) | `track` (`"track:2"`), `length` (seconds), `looped` |
+| `animate_stop` | `track`, `fade` (0.1) | `state`: `Stopping` while it fades out, else `Stopped` |
 | `stats` | | `instances`, `parts`, `generation`, `streams`, `frames`, `renderer` (memory) |
 | `release` | | Lets go now of what a quiet process lets go of (see "Wire protocol") |
 | `close` | | Drops the scene, and its renders in the default place |
@@ -295,10 +299,69 @@ scene's moment, from the frame's camera. What moves with the clock:
 - Beams: TextureSpeed scrolls their texture.
 - The sky's stars twinkle.
 
-What does not: parts (no physics; move them with `set`), tweens and animations (the API has none; set the values), and a
-Trail (it draws the path its attachments took, and the scene keeps no record of how they moved: it is drawn as one that
-has not moved). A stepped scene's frames are drawn exactly (as with
-`exact`: its history changes every frame) and the reply carries `time`.
+- Tweens (`tween`) and animation tracks (`animate`) write their properties and joints at the new moment.
+
+What does not: parts (no physics; move them with `set`, a tween or an animation), and a Trail (it draws the path its
+attachments took, and the scene keeps no record of how they moved: it is drawn as one that has not moved). A stepped
+scene's frames are drawn exactly (as with `exact`: its history changes every frame) and the reply carries `time`.
+
+### tween, tween_cancel
+
+`tween` is `TweenService:Create(ref, TweenInfo.new(time, style, direction, repeat, reverses, delay), props):Play()` at the
+scene's clock (0 for a still scene). `style` is an `Enum.EasingStyle` item (`"Bounce"`, `"Enum.EasingStyle.Bounce"` or its
+number), `direction` an `Enum.EasingDirection` one. Each property goes from its value when the tween's first step comes
+(after the delay) to the value given, in any form `set` takes:
+
+- It is stepped as `r-object render --time` steps a playback's `to` tween ([playback.md](playback.md), `tweens`): on the
+  1/60 s frames, the frame it is played in drawn one frame's step in (as a Roblox client draws it), an iteration
+  ending on the first frame that reaches its length, a delay before every iteration. A scene saved before a tween and
+  drawn by `r-object render --time t` with the same tween in its playback is the scene stepped to `t`, pixel for pixel
+  (see "Tests").
+- The values are written to the scene as the clock moves, as TweenService writes them: `get` and `save` see them, and a
+  `set` of a tweened property is overwritten at the next step.
+- A part's `Position`, `Orientation` and `Rotation` tween as Vector3s, written through its CFrame (the rest of it kept);
+  numbers, bools, Vector3s, Vector2s, Color3s, CFrames (position lerped, rotation slerped), UDims, UDim2s, Rects and
+  enums tween; bools and enums change at the end. Text, content, sequences and `BrickColor` are refused with
+  `bad_value`, as TweenService refuses them.
+- A tween of a property another tween is moving cancels the older tween (TweenService's rule). A tween of an instance
+  that is destroyed is cancelled.
+- `tween_cancel` stops a tween where it is: its properties keep the values it last wrote.
+
+```json
+{"id": 1, "op": "tween", "ref": "ball", "props": {"Position": [0, 6, 0], "Transparency": 0.5}, "time": 0.8, "style": "Bounce"}
+{"id": 1, "ok": true, "tween": "tween:1"}
+{"id": 2, "op": "step", "dt": 0.25}
+```
+
+### animate, animate_stop
+
+`animate` plays a KeyframeSequence onto a rig's joints from the scene's clock, as
+`Animator:LoadAnimation(animation):Play(fade, weight, speed)` does. The sequence is an instance in the scene (built with
+`create`: a KeyframeSequence, its Keyframes with their `Time`, Poses under them named for the joints), or the first
+KeyframeSequence in a .rbxm / .rbxmx file. As the clock moves:
+
+- Each joint's offset (a Motor6D's or a Bone's `Transform`) is its Poses' CFrames interpolated at the track's time
+  (`(clock - start) * speed`; looped, it wraps): position lerped, rotation slerped, eased by the earlier Pose's
+  `EasingStyle` and `EasingDirection`. A joint is a Motor6D found by its Part1's name, or a Bone by its own.
+- The rig's parts are placed from its root part (the HumanoidRootPart, else the PrimaryPart, else a part no Motor6D
+  places), which stays where it is (move it with `set` and the rig follows): a Motor6D's Part1 at
+  `Part0.CFrame * C0 * Transform * C1:Inverse()`, a Weld's at `C0 * C1:Inverse()`, a WeldConstraint's where it was
+  against the other part when the rig was first animated. A Bone's CFrame is written as its rest CFrame times
+  `Transform` (files hold no Transform; r-object draws a Bone from its CFrame).
+- A track fades in over `fade` seconds. An unlooped track holds its last pose at its end and fades out over 0.1 s, as
+  `AnimationTrack:Stop()` fades; `animate_stop` fades it out over its `fade`. With its weight under 1 the pose is
+  that share of the way from rest. Tracks of a rig blend: per joint, the highest `Priority` keying it wins, and
+  tracks of one priority are weighted. When a rig's last track has faded out, its joints go back to rest.
+- r-object's reading, not measured in Studio: `Cubic`, `Elastic` and `Bounce` Poses take `In` and `Out` the other way round
+  from TweenService (`In` eases as `Enum.EasingDirection.Out`), `CubicV2` the same way; `Constant` holds a Pose until
+  the next one; `Pose.Weight` (deprecated) is not read. `CurveAnimation`s are not played.
+
+```json
+{"id": 1, "op": "animate", "ref": "controller", "animation": "wave", "looped": true}
+{"id": 1, "ok": true, "track": "track:2", "length": 1.0, "looped": true}
+{"id": 2, "op": "step", "dt": 0.5}
+{"id": 3, "op": "animate_stop", "track": "track:2"}
+```
 
 ### pick
 
@@ -342,6 +405,19 @@ world point on the surface under the pixel, and `distance` is its distance from 
     without frames (nothing left).
   - `step` moves the clock; a stepped scene with a ParticleEmitter draws, at 0.5 s and 1 s, what `job::run` draws of
     its saved file with a playback at that time, pixel for pixel, and its particles move between the two.
+- `scene_server`, tweens and animations:
+  - Tweens against TweenService's formulas at sample times (Linear, Quad Out, Sine InOut, Bounce Out), a frame's step
+    in from the frame they are played in; a part's Position with its rotation kept; completing, reversing and
+    repeating; a newer tween cancelling the older; a delayed tween going from the value at its delay's end; a
+    destroyed instance's tween cancelled; errors (an unknown style with a hint, text and BrickColor refused).
+  - **Pixel identity**: a scene with tweens (Size, Color and CFrame Quad Out; Transparency Sine InOut reversing,
+    repeating and delayed), stepped to 0.5 s and 1.25 s, draws what `job::run` draws of the scene saved before them
+    with the same tweens in its playback.
+  - A rig built in code (two parts, a Motor6D, an AnimationController) and a two-keyframe KeyframeSequence: the arm at
+    `Part0 * C0 * Transform * C1:Inverse()` with Transform halfway between the keys at 0.5 s; fading in and out;
+    following its root; back at rest after its end; a looped track at speed 2; `animate_stop`; errors.
+- `scene::keyframes`: Poses eased as their style says (Linear, Constant, Cubic, CubicV2); a rig placing its parts along
+  a Motor6D and a Weld.
 - `crates/r-object/tests/scene_protocol.rs`: the binary over stdin, with the same scene saved and drawn by
   `r-object render --no-service`. The two PNGs are compared byte for byte, lines without `"op"` still reach the worker, and a
   line that is not JSON gets the scene protocol's reply.

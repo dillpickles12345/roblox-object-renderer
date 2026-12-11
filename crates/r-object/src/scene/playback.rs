@@ -1084,7 +1084,7 @@ fn cframe_json(cframe: Affine3A) -> serde_json::Value {
 /// A property's value as the file holds it (or its class's default), as a playback value: what a
 /// tween starts from when nothing changed the property before, and `{"initial": true}`. A content
 /// value is the URI drawn from either of its names ("" for none).
-fn authored(instance: &Instance, property: &str) -> Option<serde_json::Value> {
+pub(crate) fn authored(instance: &Instance, property: &str) -> Option<serde_json::Value> {
 	use serde_json::json;
 	if let Some(names) = super::load::content_names(instance.class.as_str(), property) {
 		return Some(json!(props::content(instance, &[names.content, names.legacy]).unwrap_or_default()));
@@ -1167,6 +1167,53 @@ fn tweened(tween: &Tween, from: &serde_json::Value, elapsed: f32, initial: Optio
 /// One iteration of a TweenService tween: its duration, twice that when it reverses.
 fn tween_cycle(tween: &Tween) -> f32 {
 	tween.duration.max(0.0) * if tween.reverses { 2.0 } else { 1.0 }
+}
+
+/// One `to` tween of one value alone, from `from`, stepped on the 1/60 s grid as a playback steps it ([`Running`]): what
+/// `r-object scene`'s `tween` op writes as its clock moves, so a scene stepped to a moment holds what `r-object render --time` of
+/// the same tween in a playback draws. Worked out once to `until` seconds.
+pub(crate) struct LoneTween {
+	channel: Channel,
+	until: f32,
+}
+
+impl LoneTween {
+	pub(crate) fn new(tween: Tween, from: serde_json::Value, until: f32) -> Self {
+		let grid = frame_times(None, until, 0.0);
+		let start = quantize(&grid, tween.at);
+		let mut channel = Channel {
+			referent: Ref::none(),
+			property: "",
+			alias: None,
+			initial: Some(from),
+			events: vec![(start, Event::Tween(std::sync::Arc::new(tween)))],
+			keyframes: None,
+			sorted_keyframes: Vec::new(),
+			states: Vec::new(),
+			done: 0,
+			tweens: false,
+		};
+		channel.finalize(&grid);
+		Self { channel, until }
+	}
+
+	/// The value at `time`; None before the tween is played and while its delay runs.
+	pub(crate) fn at(&self, time: f32) -> Option<serde_json::Value> {
+		self.channel.at(time)
+	}
+
+	/// How far it was worked out.
+	pub(crate) fn until(&self) -> f32 {
+		self.until
+	}
+
+	/// The moment it wrote its end value and stopped, when that came by `until` (never for a tween repeating for ever).
+	pub(crate) fn ended(&self) -> Option<f32> {
+		match self.channel.states.last() {
+			Some((time, ChannelState::Value { json: Some(_), .. })) if self.channel.events.iter().all(|(_, event)| !matches!(event, Event::Tween(tween) if tween.repeat_count < 0)) => Some(*time),
+			_ => None,
+		}
+	}
 }
 
 /// A TweenService tween as a Roblox client steps it, once a frame after the frame's scripts and before
