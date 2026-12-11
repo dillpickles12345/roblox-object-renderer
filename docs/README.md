@@ -15,6 +15,7 @@ Reference guides for running `r-object`, understanding its rendering rules, and 
 | [cost.md](cost.md) | `r-object cost`: draw call batching, triangle counts, LODs, and software occlusion culling |
 | [cost-loop.md](cost-loop.md) | Optimization loop: phone ms cost attribution, findings, in-memory what-if edits, visual checks, Lune export, and budgets |
 | [service.md](service.md) | Background render service, concurrent callers, HTTP API, job JSON, caching, memory admission, and profiling |
+| [scene.md](scene.md) | `r-object scene`: build and change a scene in code over JSON lines (Python and Node clients), render, pick, and save it |
 | [viewport-worker.md](viewport-worker.md) | `r-object viewport-worker`: persistent `ViewportFrame` renderer and its JSON protocol |
 | [assets.md](assets.md) | Asset downloads, Open Cloud API keys, account broker, GPU texture caches, shared content store, and disk cleanup |
 | [local-files.md](local-files.md) | Local file identity, OS stamps, recent-window and untrusted-volume hashing, concurrent-write safety, and GUI local files |
