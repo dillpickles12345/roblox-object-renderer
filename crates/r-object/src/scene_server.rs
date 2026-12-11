@@ -30,6 +30,13 @@ pub const PROTOCOL: u64 = 1;
 /// The largest image a render may ask for, per axis.
 pub const MAX_SIZE: u32 = 8192;
 
+/// The most bytes of image a reply carries in `data` (before base64, which makes them a third more): a 4096 x 4096
+/// RGBA frame. A larger one is written to a file.
+pub const MAX_INLINE: usize = 64 << 20;
+
+/// The most frames a second a recording plays at.
+pub const MAX_FPS: f64 = 240.0;
+
 /// How many of the renders written to the default place (`<state dir>/scene/<pid>`) are kept: the newest.
 pub const KEPT_FRAMES: usize = 8;
 
@@ -43,6 +50,10 @@ fn keys_of(op: &str) -> Option<&'static [&'static str]> {
 		"close" | "stats" | "release" => &[],
 		"render" => &["view", "camera", "stream", "exact", "strict", "out"],
 		"pick" => &["points", "stream"],
+		"record_start" => &["out", "fps", "view", "camera", "stream"],
+		"record_frame" => &["camera", "stream", "exact", "strict"],
+		"record_stop" => &["stream"],
+		"step" => &["dt", "time"],
 		"create" => &["class", "parent", "ref", "props", "attributes"],
 		"set" => &["ref", "props", "attributes"],
 		"get" => &["ref", "props", "all"],
@@ -56,7 +67,7 @@ fn keys_of(op: &str) -> Option<&'static [&'static str]> {
 	})
 }
 
-const OPS: [&str; 18] = ["hello", "new", "describe", "batch", "close", "stats", "release", "render", "pick", "create", "set", "get", "destroy", "clone", "find", "tree", "load", "save"];
+const OPS: [&str; 22] = ["hello", "new", "describe", "batch", "close", "stats", "release", "render", "pick", "record_start", "record_frame", "record_stop", "step", "create", "set", "get", "destroy", "clone", "find", "tree", "load", "save"];
 
 /// The ops an atomic batch may hold: edits it checks whole before applying any, and reads.
 const ATOMIC_OPS: [&str; 9] = ["create", "set", "get", "destroy", "clone", "find", "tree", "describe", "stats"];
@@ -235,6 +246,18 @@ struct Stream {
 	last: Option<Last>,
 	/// A kept frame says an asset is missing on the frame that first meets it alone: later ones draw on without it
 	missing: Vec<String>,
+	/// The video its frames go into, from `record_start` to `record_stop`
+	recording: Option<Recording>,
+}
+
+/// A stream's recording: ffmpeg taking each frame the stream draws, at the size and with the view it started with,
+/// and its camera when a frame names none.
+struct Recording {
+	recorder: crate::video::FrameRecorder,
+	file: PathBuf,
+	view: ViewRequest,
+	camera: Option<Value>,
+	fps: f64,
 }
 
 struct Last {
@@ -247,7 +270,7 @@ struct Last {
 
 impl Stream {
 	fn new() -> Self {
-		Self { clip: ClipKept::live(), camera: None, last: None, missing: Vec::new() }
+		Self { clip: ClipKept::live(), camera: None, last: None, missing: Vec::new(), recording: None }
 	}
 
 	/// Lets go of its GPU history and its last frame's ids and depth: the next frame starts its history again, a pick
@@ -268,11 +291,14 @@ struct SceneState {
 	streams: HashMap<String, Stream>,
 	/// Its downloads are to be fetched before the next frame ([`r_object_assets::Assets::warm`])
 	warm: bool,
+	/// The scene's clock, seconds since its emitters, beams and stars started (`step`); none until it is first stepped:
+	/// a still, as `r-object render` draws a file without `--time`
+	time: Option<f64>,
 }
 
 impl SceneState {
 	fn new(editor: Editor) -> Self {
-		Self { editor, refs: RefTable::default(), streams: HashMap::new(), warm: true }
+		Self { editor, refs: RefTable::default(), streams: HashMap::new(), warm: true, time: None }
 	}
 
 	fn resolve(&self, name: &str) -> Result<Ref, OpError> {
@@ -546,6 +572,8 @@ pub struct SceneServer {
 	frames: u64,
 	/// The renders written to the default place, oldest first, and the scene of each ([`KEPT_FRAMES`])
 	written: VecDeque<(String, PathBuf)>,
+	/// The ffmpeg recordings use, when the host named one (none: [`crate::video::find_ffmpeg`] at `record_start`)
+	ffmpeg: Option<Option<PathBuf>>,
 }
 
 /// A request's string field.
@@ -730,6 +758,42 @@ fn missing_warning(missing: &[String], offline: bool) -> String {
 	line + " (see stats.missing)"
 }
 
+/// Where a render's image goes (`out`).
+enum Out {
+	/// Nowhere: the frame is drawn for its timings, picking or a recording
+	None,
+	/// In the reply's `data`, base64: the PNG, or (`rgba`) the raw rows, top first, 4 bytes a pixel
+	Inline { rgba: bool },
+	/// A PNG file; none named: the default place
+	File(Option<PathBuf>),
+}
+
+/// A render's `out`, checked before the frame is drawn: an RGBA frame too large for a reply is refused at once.
+fn out_of(out: Option<&Value>, view: &ViewRequest) -> Result<Out, OpError> {
+	match out {
+		Some(Value::Object(map)) if map.get("none").and_then(Value::as_bool) == Some(true) => Ok(Out::None),
+		Some(Value::Object(map)) if map.get("base64").and_then(Value::as_bool) == Some(true) => {
+			let rgba = match map.get("format") {
+				None | Some(Value::Null) => false,
+				Some(Value::String(format)) if format == "png" => false,
+				Some(Value::String(format)) if format == "rgba" => true,
+				Some(other) => return Err(bad(format!("out.format is \"png\" or \"rgba\", not {other}"))),
+			};
+			let raw = view.width as usize * view.height as usize * 4;
+			if rgba && raw > MAX_INLINE {
+				return Err(bad(format!("a {} x {} RGBA frame is {raw} bytes, over the {MAX_INLINE} a reply carries: write a file (\"out\": {{\"file\": ..}})", view.width, view.height)));
+			}
+			Ok(Out::Inline { rgba })
+		}
+		None | Some(Value::Null) | Some(Value::Object(_)) => match out.and_then(|out| out.get("file")) {
+			Some(Value::String(file)) => Ok(Out::File(Some(std::path::absolute(file).unwrap_or_else(|_| PathBuf::from(file))))),
+			Some(other) => Err(bad(format!("out.file is a path, not {other}"))),
+			None => Ok(Out::File(None)),
+		},
+		Some(other) => Err(bad(format!("out is {{\"file\": ..}}, {{\"base64\": true}} (with \"format\": \"png\" or \"rgba\") or {{\"none\": true}}, not {other}"))),
+	}
+}
+
 /// A camera's spec as the reply names it.
 fn camera_json(camera: &Camera) -> Value {
 	json!({ "mode": "cFrame", "components": camera.cframe_components(), "fov": camera.fov })
@@ -738,18 +802,24 @@ fn camera_json(camera: &Camera) -> Value {
 impl SceneServer {
 	/// A server whose renderer starts with the first `hello` or frame. Default images go under `state_dir`.
 	pub fn new(assets: r_object_assets::Assets, state_dir: PathBuf, offline: bool) -> Self {
-		Self { scenes: HashMap::new(), renderer: None, assets, frames_root: state_dir.join("scene"), offline, frames: 0, written: VecDeque::new() }
+		Self { scenes: HashMap::new(), renderer: None, assets, frames_root: state_dir.join("scene"), offline, frames: 0, written: VecDeque::new(), ffmpeg: None }
 	}
 
 	/// A server drawing with `renderer` (a test's, a host's).
 	pub fn with_renderer(renderer: Renderer, state_dir: PathBuf, offline: bool) -> Self {
 		let assets = renderer.assets.clone();
-		Self { scenes: HashMap::new(), renderer: Some(renderer), assets, frames_root: state_dir.join("scene"), offline, frames: 0, written: VecDeque::new() }
+		Self { scenes: HashMap::new(), renderer: Some(renderer), assets, frames_root: state_dir.join("scene"), offline, frames: 0, written: VecDeque::new(), ffmpeg: None }
 	}
 
 	/// Renders naming no file go to `<root>/<pid>` rather than `<state dir>/scene/<pid>`.
 	pub fn frames_under(mut self, root: PathBuf) -> Self {
 		self.frames_root = root;
+		self
+	}
+
+	/// Recordings use `ffmpeg` (none: there is no ffmpeg) rather than the one found on the PATH.
+	pub fn with_ffmpeg(mut self, ffmpeg: Option<PathBuf>) -> Self {
+		self.ffmpeg = Some(ffmpeg);
 		self
 	}
 
@@ -833,6 +903,10 @@ impl SceneServer {
 			}
 			"render" => self.render(&scene, request),
 			"pick" => self.pick(&scene, request),
+			"record_start" => self.record_start(&scene, request),
+			"record_frame" => self.record_frame(&scene, request),
+			"record_stop" => self.record_stop(&scene, request),
+			"step" => step(self.state(&scene)?, request),
 			"create" | "set" | "get" | "destroy" | "clone" | "find" | "tree" | "load" | "save" => {
 				let state = self.state(&scene)?;
 				match op {
@@ -989,10 +1063,25 @@ impl SceneServer {
 
 	fn render(&mut self, scene: &str, request: &Value) -> OpResult {
 		let started = Instant::now();
-		let mut view = view_of(request)?;
 		let stream_name = optional_string(request, "stream")?.unwrap_or("main").to_string();
+		// a recording stream's frames are drawn at its size, with its view unless one is named, and its camera unless one is
+		let recording = self.scenes.get(scene).and_then(|state| state.streams.get(&stream_name)).and_then(|stream| stream.recording.as_ref()).map(|recording| (recording.view.clone(), recording.camera.clone()));
+		let mut view = match (request.get("view"), &recording) {
+			(None | Some(Value::Null), Some((view, _))) => view.clone(),
+			_ => view_of(request)?,
+		};
+		if let Some((recorded, _)) = &recording
+			&& (view.width, view.height) != (recorded.width, recorded.height)
+		{
+			return Err(bad(format!("stream {stream_name:?} records {} x {} frames, not {} x {} (leave out \"view\", or render on another \"stream\")", recorded.width, recorded.height, view.width, view.height)));
+		}
+		let camera_asked = match request.get("camera") {
+			None | Some(Value::Null) => recording.and_then(|(_, camera)| camera),
+			Some(camera) => Some(camera.clone()),
+		};
 		let exact = request.get("exact").and_then(Value::as_bool).unwrap_or(false);
 		let strict = request.get("strict").and_then(Value::as_bool).unwrap_or(false);
+		let out = out_of(request.get("out"), &view)?;
 		let offline = self.offline;
 		self.open_renderer()?;
 		self.frames += 1;
@@ -1003,7 +1092,7 @@ impl SceneServer {
 		let state = self.scenes.get_mut(scene).expect("made above");
 		let stream_camera = state.streams.get(&stream_name).and_then(|stream| stream.camera.clone());
 		let mut warnings: Vec<String> = Vec::new();
-		view.camera = match request.get("camera") {
+		view.camera = match camera_asked.as_ref() {
 			None | Some(Value::Null) => {
 				let (camera, why) = current_camera(&state.editor);
 				warnings.extend(why);
@@ -1031,7 +1120,25 @@ impl SceneServer {
 		stream.camera = Some(view.camera.clone());
 		let walk_started = Instant::now();
 		let generation = state.editor.generation();
-		let scene_ref = state.editor.frame();
+		// a stepped scene: the walked scene with its emitters', beams' and trails' history at its moment, as `r-object render
+		// --time` draws its saved file (a playback that changes nothing, from the camera's eye)
+		let timed = match state.time {
+			Some(time) => {
+				let mut timed = state.editor.frame().clone();
+				let playback = crate::scene::Playback { time: time as f32, trail_eye: view.camera.fixed_eye(), ..Default::default() };
+				let resolved = playback.resolve(state.editor.document()).map_err(|error| OpError::new("internal", format!("the scene at {time} s: {error:#}")))?;
+				resolved.apply_history(state.editor.document(), &mut timed);
+				Some(timed)
+			}
+			None => None,
+		};
+		// a timed scene's frames are drawn exactly: the history changes every frame, and a copy of the walk's scene keeps
+		// no record of its edits
+		let exact = exact || timed.is_some();
+		let scene_ref = match &timed {
+			Some(timed) => timed,
+			None => state.editor.frame(),
+		};
 		let walk_ms = walk_started.elapsed().as_secs_f64() * 1000.0;
 		let warm_started = Instant::now();
 		if state.warm {
@@ -1073,18 +1180,32 @@ impl SceneServer {
 		}
 		let image = images.pop().ok_or_else(|| OpError::new("render_failed", "the renderer drew no image"))?;
 		let encode_started = Instant::now();
-		let out = request.get("out");
 		let mut reply = json!({ "width": image.width, "height": image.height, "generation": generation, "camera": camera_json(&image.camera) });
-		match out {
-			Some(Value::Object(map)) if map.get("none").and_then(Value::as_bool) == Some(true) => {}
-			Some(Value::Object(map)) if map.get("base64").and_then(Value::as_bool) == Some(true) => {
-				let png = crate::output::encode_png(image.width, image.height, &image.rgba, true).map_err(|error| OpError::new("internal", format!("{error:#}")))?;
-				reply["data"] = json!(base64_encode(&png));
+		if let Some(time) = state.time {
+			reply["time"] = json!(time);
+		}
+		if let Some(recording) = &mut stream.recording {
+			if let Err(error) = recording.recorder.write(&image.rgba) {
+				let file = recording.file.clone();
+				// its ffmpeg stopped and its partial file removed
+				stream.recording = None;
+				return Err(OpError::new("io", format!("recording {}: {error:#}; the recording is discarded", file.display())));
 			}
-			None | Some(Value::Null) | Some(Value::Object(_)) => {
-				let (path, default) = match out.and_then(|out| out.get("file")) {
-					Some(Value::String(file)) => (std::path::absolute(file).unwrap_or_else(|_| PathBuf::from(file)), false),
-					Some(other) => return Err(bad(format!("out.file is a path, not {other}"))),
+			reply["recording"] = json!({ "file": recording.file, "frames": recording.recorder.frames() });
+		}
+		match out {
+			Out::None => {}
+			Out::Inline { rgba } => {
+				let bytes = if rgba { image.rgba.clone() } else { crate::output::encode_png(image.width, image.height, &image.rgba, true).map_err(|error| OpError::new("internal", format!("{error:#}")))? };
+				if bytes.len() > MAX_INLINE {
+					return Err(bad(format!("the frame's PNG is {} bytes, over the {MAX_INLINE} a reply carries: write a file (\"out\": {{\"file\": ..}})", bytes.len())));
+				}
+				reply["data"] = json!(base64_encode(&bytes));
+				reply["format"] = json!(if rgba { "rgba" } else { "png" });
+			}
+			Out::File(file) => {
+				let (path, default) = match file {
+					Some(path) => (path, false),
 					None => (default_out, true),
 				};
 				if let Some(folder) = path.parent() {
@@ -1102,7 +1223,6 @@ impl SceneServer {
 					}
 				}
 			}
-			Some(other) => return Err(bad(format!("out is {{\"file\": ..}}, {{\"base64\": true}} or {{\"none\": true}}, not {other}"))),
 		}
 		let encode_ms = encode_started.elapsed().as_secs_f64() * 1000.0;
 		let ms = |value: f64| (value * 1000.0).round() / 1000.0;
@@ -1184,6 +1304,108 @@ impl SceneServer {
 		}
 		Ok(json!({ "hits": hits, "generation": generation }))
 	}
+}
+
+impl SceneServer {
+	/// Starts a stream's recording: every frame the stream draws from now on (`render`, `record_frame`) goes into the
+	/// video through ffmpeg, as `r-object video` encodes its clips, until `record_stop`.
+	fn record_start(&mut self, scene: &str, request: &Value) -> OpResult {
+		let stream_name = optional_string(request, "stream")?.unwrap_or("main").to_string();
+		let view = view_of(request)?;
+		let fps = match request.get("fps") {
+			None | Some(Value::Null) => 30.0,
+			Some(fps) => fps.as_f64().filter(|fps| *fps > 0.0 && *fps <= MAX_FPS).ok_or_else(|| bad(format!("fps is a number above 0, at most {MAX_FPS}, not {fps}")))?,
+		};
+		let file = match request.get("out") {
+			Some(Value::String(file)) => file.as_str(),
+			Some(Value::Object(map)) if map.get("file").is_some_and(Value::is_string) => map["file"].as_str().unwrap_or_default(),
+			_ => return Err(bad("missing \"out\" (the video's path: .mp4, .webm or .gif)")),
+		};
+		let file = std::path::absolute(file).unwrap_or_else(|_| PathBuf::from(file));
+		let format = match file.extension().and_then(|extension| extension.to_str()).map(str::to_ascii_lowercase).as_deref() {
+			Some("mp4") => crate::video::VideoFormat::Mp4,
+			Some("webm") => crate::video::VideoFormat::Webm,
+			Some("gif") => crate::video::VideoFormat::Gif,
+			_ => return Err(bad(format!("out: a .mp4, .webm or .gif file, not {}", file.display()))),
+		};
+		if format != crate::video::VideoFormat::Gif && (!view.width.is_multiple_of(2) || !view.height.is_multiple_of(2)) {
+			return Err(bad(format!("an MP4 or WebM takes even sizes, not {} x {}", view.width, view.height)));
+		}
+		let camera = match request.get("camera") {
+			None | Some(Value::Null) => None,
+			// checked now when it is a spec; a camera instance or "stream" is read at each frame
+			Some(camera) => {
+				if camera.is_object() && camera.get("instance").is_none() {
+					camera_spec(camera)?;
+				} else if !camera.is_object() && camera.as_str() != Some("stream") {
+					return Err(bad(format!("camera is a CameraSpec, {{\"instance\": ref}} or \"stream\", not {camera}")));
+				}
+				Some(camera.clone())
+			}
+		};
+		let recording = self.state(scene)?.streams.get(&stream_name).is_some_and(|stream| stream.recording.is_some());
+		if recording {
+			return Err(bad(format!("stream {stream_name:?} is recording already (record_stop it, or record another \"stream\")")));
+		}
+		let ffmpeg = self.ffmpeg.clone().unwrap_or_else(crate::video::find_ffmpeg).ok_or_else(|| {
+			let mut error = OpError::new("io", "recording needs ffmpeg, which was not found");
+			error.hint = Some("install ffmpeg on the PATH, or set R_OBJECT_FFMPEG to its executable".into());
+			error
+		})?;
+		if let Some(folder) = file.parent() {
+			std::fs::create_dir_all(folder).map_err(|error| OpError::new("io", format!("creating {}: {error}", folder.display())))?;
+		}
+		let recorder = crate::video::FrameRecorder::start(format, &ffmpeg, &file, (view.width, view.height), fps as f32).map_err(|error| OpError::new("io", format!("{error:#}")))?;
+		let encoder = recorder.encoder();
+		let reply = json!({ "file": file, "fps": fps, "width": view.width, "height": view.height, "encoder": encoder });
+		let state = self.scenes.get_mut(scene).expect("made above");
+		state.streams.entry(stream_name).or_insert_with(Stream::new).recording = Some(Recording { recorder, file, view, camera, fps });
+		Ok(reply)
+	}
+
+	/// A frame drawn into a stream's recording alone: a render with no image out.
+	fn record_frame(&mut self, scene: &str, request: &Value) -> OpResult {
+		let stream_name = optional_string(request, "stream")?.unwrap_or("main");
+		if self.scenes.get(scene).and_then(|state| state.streams.get(stream_name)).is_none_or(|stream| stream.recording.is_none()) {
+			self.state(scene)?;
+			return Err(bad(format!("stream {stream_name:?} is not recording (record_start first)")));
+		}
+		let mut render = request.clone();
+		render["out"] = json!({ "none": true });
+		self.render(scene, &render)
+	}
+
+	/// Ends a stream's recording: the video is finished and put in place.
+	fn record_stop(&mut self, scene: &str, request: &Value) -> OpResult {
+		let stream_name = optional_string(request, "stream")?.unwrap_or("main");
+		let state = self.state(scene)?;
+		let recording = state.streams.get_mut(stream_name).and_then(|stream| stream.recording.take()).ok_or_else(|| bad(format!("stream {stream_name:?} is not recording")))?;
+		let Recording { recorder, file, view, fps, .. } = recording;
+		if recorder.frames() == 0 {
+			return Err(bad("no frames were recorded (render or record_frame on the stream first); the recording is discarded"));
+		}
+		let encoder = recorder.encoder();
+		let frames = recorder.finish().map_err(|error| OpError::new("io", format!("recording {}: {error:#}", file.display())))?;
+		let duration = ((frames as f64 / fps) * 1e6).round() / 1e6;
+		Ok(json!({ "file": file, "frames": frames, "duration": duration, "fps": fps, "width": view.width, "height": view.height, "encoder": encoder }))
+	}
+}
+
+/// Moves a scene's clock: by `dt` seconds, or to `time`. Its emitters, beams and stars are drawn at the new moment.
+fn step(state: &mut SceneState, request: &Value) -> OpResult {
+	let number = |key: &str| -> Result<Option<f64>, OpError> {
+		match request.get(key) {
+			None | Some(Value::Null) => Ok(None),
+			Some(value) => value.as_f64().filter(|value| *value >= 0.0 && value.is_finite()).map(Some).ok_or_else(|| bad(format!("\"{key}\" is seconds, 0 or more, not {value}"))),
+		}
+	};
+	let time = match (number("dt")?, number("time")?) {
+		(Some(dt), None) => state.time.unwrap_or(0.0) + dt,
+		(None, Some(time)) => time,
+		_ => return Err(bad("step takes \"dt\" (seconds to move on) or \"time\" (the moment to move to)")),
+	};
+	state.time = Some(time);
+	Ok(json!({ "time": time }))
 }
 
 impl Drop for SceneServer {
@@ -1848,13 +2070,21 @@ mod tests {
 
 	/// `r-object render` of a saved file: the same job path, in this process, with the same view.
 	fn rendered(server: &SceneServer, file: &Path, view: &ViewRequest, out: &Path) -> Vec<u8> {
-		let job: crate::job::Job = serde_json::from_value(json!({
+		rendered_at(server, file, view, out, None)
+	}
+
+	/// `r-object render` of a saved file, at a moment (`--time`) when one is given.
+	fn rendered_at(server: &SceneServer, file: &Path, view: &ViewRequest, out: &Path, time: Option<f32>) -> Vec<u8> {
+		let mut job = json!({
 			"input": file,
 			"out": out,
 			"views": [serde_json::to_value(crate::job::NamedView { name: "render".into(), view: view.clone() }).unwrap()],
 			"relativeTo": std::env::current_dir().unwrap(),
-		}))
-		.unwrap();
+		});
+		if let Some(time) = time {
+			job["playback"] = json!({ "time": time });
+		}
+		let job: crate::job::Job = serde_json::from_value(job).unwrap();
 		let result = crate::job::run(server.renderer.as_ref().unwrap(), &crate::job::SceneCache::default(), &job).unwrap();
 		crate::output::decode_png(result.views[0].file.as_ref().unwrap()).unwrap().2
 	}
@@ -2149,6 +2379,149 @@ mod tests {
 		assert_eq!(code(&mut server, json!({"op": "render", "view": view, "camera": {"instance": "nobody"}})), "unknown_ref");
 		red_and_blue(&mut server, "model");
 		assert!(warned(&render(&mut server, json!({"instance": "Camera"}))));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A frame in the reply is the file render's bytes: the PNG byte for byte, the RGBA its pixels. An RGBA frame over
+	/// [`MAX_INLINE`] is refused before it is drawn.
+	#[test]
+	fn an_image_in_the_reply_is_the_file_byte_for_byte() {
+		let (mut server, dir) = drawing("inline");
+		red_and_blue(&mut server, "place");
+		let view = json!({"width": 64, "height": 48});
+		let camera = json!({"eye": [8, 6, 10], "target": [0, 1, 0]});
+		let file = dir.join("frame.png");
+		let written = ok(&mut server, json!({"op": "render", "view": view, "camera": camera, "out": {"file": file}}));
+		let png = ok(&mut server, json!({"op": "render", "view": view, "camera": camera, "out": {"base64": true}}));
+		assert_eq!(png["format"], json!("png"));
+		assert!(base64_decode(png["data"].as_str().unwrap()).unwrap() == std::fs::read(&file).unwrap(), "the reply's PNG differs from the file's");
+		let rgba = ok(&mut server, json!({"op": "render", "view": view, "camera": camera, "out": {"base64": true, "format": "rgba"}}));
+		assert_eq!((&rgba["format"], &rgba["width"], &rgba["height"]), (&json!("rgba"), &json!(64), &json!(48)));
+		let raw = base64_decode(rgba["data"].as_str().unwrap()).unwrap();
+		assert_eq!(raw.len(), 64 * 48 * 4);
+		assert!(raw == pixels(&written), "the reply's RGBA differs from the file's pixels");
+		assert_eq!(code(&mut server, json!({"op": "render", "view": {"width": 8192, "height": 8192}, "out": {"base64": true, "format": "rgba"}})), "bad_request");
+		assert_eq!(code(&mut server, json!({"op": "render", "view": view, "out": {"base64": true, "format": "jpeg"}})), "bad_request");
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// What ffprobe counts of a video's first stream: its frames, width and height.
+	fn probed(ffmpeg: &Path, video: &Path) -> (u64, u64, u64) {
+		let ffprobe = ffmpeg.with_file_name(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" });
+		let ffprobe = if ffprobe.is_file() { ffprobe } else { PathBuf::from("ffprobe") };
+		let output = std::process::Command::new(ffprobe).args(["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames,width,height", "-of", "json"]).arg(video).output().unwrap();
+		let probed: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| panic!("ffprobe {}: {error} {}", video.display(), String::from_utf8_lossy(&output.stderr)));
+		let stream = &probed["streams"][0];
+		(stream["nb_read_frames"].as_str().and_then(|frames| frames.parse().ok()).unwrap_or(0), stream["width"].as_u64().unwrap_or(0), stream["height"].as_u64().unwrap_or(0))
+	}
+
+	/// A recording takes every frame its stream draws, renders and record_frames alike, at its size; record_stop
+	/// finishes an MP4 ffprobe reads as those frames. Without ffmpeg (on the PATH, or R_OBJECT_FFMPEG) it is skipped.
+	#[test]
+	fn a_recording_takes_every_frame_of_its_stream() {
+		let Some(ffmpeg) = crate::video::find_ffmpeg() else {
+			eprintln!("no ffmpeg: skipped");
+			return;
+		};
+		let (mut server, dir) = drawing("record");
+		red_and_blue(&mut server, "place");
+		let video = dir.join("clip").join("moving.mp4");
+		let started = ok(&mut server, json!({"op": "record_start", "out": video, "fps": 10, "view": {"width": 64, "height": 48}, "camera": {"eye": [8, 6, 10], "target": [0, 1, 0]}}));
+		assert_eq!((&started["width"], &started["height"], &started["fps"]), (&json!(64), &json!(48), &json!(10.0)));
+		assert_eq!(code(&mut server, json!({"op": "record_start", "out": video, "view": {"width": 64, "height": 48}})), "bad_request");
+		for frame in 0..10 {
+			ok(&mut server, json!({"op": "set", "ref": "ball", "props": {"Position": [-3.0 + frame as f64 * 0.6, 1, 0]}}));
+			let reply = if frame < 5 { ok(&mut server, json!({"op": "render", "out": {"none": true}})) } else { ok(&mut server, json!({"op": "record_frame"})) };
+			assert_eq!(reply["recording"]["frames"], json!(frame + 1), "{reply}");
+			assert_eq!(reply["width"], json!(64));
+		}
+		// a frame of another size does not go in; another stream's frames do not either
+		assert_eq!(code(&mut server, json!({"op": "render", "view": {"width": 32, "height": 24}})), "bad_request");
+		assert!(ok(&mut server, json!({"op": "render", "stream": "other", "view": {"width": 32, "height": 24}, "out": {"none": true}})).get("recording").is_none());
+		let stopped = ok(&mut server, json!({"op": "record_stop"}));
+		assert_eq!((&stopped["frames"], &stopped["duration"], &stopped["file"]), (&json!(10), &json!(1.0), &json!(video)));
+		assert_eq!(probed(&ffmpeg, &video), (10, 64, 48));
+		let leftovers: Vec<_> = std::fs::read_dir(video.parent().unwrap()).unwrap().flatten().map(|entry| entry.file_name()).collect();
+		assert_eq!(leftovers.len(), 1, "{leftovers:?}");
+		assert_eq!(code(&mut server, json!({"op": "record_stop"})), "bad_request");
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// What a recording refuses before it starts, and one without ffmpeg; one stopped without frames leaves no file.
+	#[test]
+	fn recordings_say_what_is_wrong() {
+		let (server, dir) = server("record-errors");
+		let mut server = server.with_ffmpeg(None);
+		let view = json!({"width": 64, "height": 48});
+		let reply = ask(&mut server, json!({"op": "record_start", "out": dir.join("a.mp4"), "view": view}));
+		assert_eq!(reply["error"]["code"], json!("io"), "{reply}");
+		assert!(reply["error"]["hint"].as_str().unwrap().contains("R_OBJECT_FFMPEG"), "{reply}");
+		assert_eq!(code(&mut server, json!({"op": "record_start", "out": dir.join("a.avi"), "view": view})), "bad_request");
+		assert_eq!(code(&mut server, json!({"op": "record_start", "out": dir.join("a.mp4"), "view": {"width": 63, "height": 48}})), "bad_request");
+		assert_eq!(code(&mut server, json!({"op": "record_start", "out": dir.join("a.mp4"), "view": view, "fps": 0})), "bad_request");
+		assert_eq!(code(&mut server, json!({"op": "record_start", "view": view})), "bad_request");
+		assert_eq!(code(&mut server, json!({"op": "record_frame"})), "bad_request");
+		assert_eq!(code(&mut server, json!({"op": "record_stop"})), "bad_request");
+		assert_eq!(code(&mut server, json!({"op": "batch", "atomic": true, "ops": [{"op": "step", "dt": 1}]})), "bad_request");
+		if let Some(ffmpeg) = crate::video::find_ffmpeg() {
+			let (server, other) = self::server("record-empty");
+			let mut server = server.with_ffmpeg(Some(ffmpeg));
+			let file = dir.join("empty").join("a.gif");
+			ok(&mut server, json!({"op": "record_start", "out": file, "view": {"width": 63, "height": 47}}));
+			assert_eq!(code(&mut server, json!({"op": "record_stop"})), "bad_request");
+			drop(server);
+			assert_eq!(std::fs::read_dir(file.parent().unwrap()).unwrap().count(), 0, "nothing left of the empty recording");
+			let _ = std::fs::remove_dir_all(&other);
+		}
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// `step` moves the scene's clock by dt or to a time; bad values are refused.
+	#[test]
+	fn step_moves_the_clock() {
+		let (mut server, dir) = server("step");
+		assert_eq!(ok(&mut server, json!({"op": "step", "dt": 0.5}))["time"], json!(0.5));
+		assert_eq!(ok(&mut server, json!({"op": "step", "dt": 0.25}))["time"], json!(0.75));
+		assert_eq!(ok(&mut server, json!({"op": "step", "time": 2}))["time"], json!(2.0));
+		assert_eq!(code(&mut server, json!({"op": "step", "dt": -1})), "bad_request");
+		assert_eq!(code(&mut server, json!({"op": "step", "dt": 1, "time": 1})), "bad_request");
+		assert_eq!(code(&mut server, json!({"op": "step"})), "bad_request");
+		// a new scene starts still
+		ok(&mut server, json!({"op": "new", "scene": "other"}));
+		assert_eq!(ok(&mut server, json!({"op": "step", "scene": "other", "dt": 1}))["time"], json!(1.0));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A stepped scene's emitters draw what `r-object render --time` draws of the saved file at that moment, pixel for
+	/// pixel, and move from one moment to the next.
+	#[test]
+	fn a_stepped_scene_draws_what_r_object_render_draws_at_its_time() {
+		let (mut server, dir) = drawing("stepped");
+		red_and_blue(&mut server, "place");
+		// the emitter's own texture: the default one is Studio's, which a machine without Studio lacks
+		let sprite = dir.join("sprite.png");
+		crate::output::write_png(&sprite, 4, 4, &[255; 64], true).unwrap();
+		ok(&mut server, json!({"op": "create", "class": "Attachment", "parent": "red", "ref": "at", "props": {"CFrame": [0, 1, 0]}}));
+		ok(&mut server, json!({"op": "create", "class": "ParticleEmitter", "parent": "at", "props": {"Rate": 40, "Speed": [6, 6], "Texture": format!("file://{}", sprite.display())}}));
+		let spec = look();
+		let c = components(&spec);
+		ok(&mut server, json!({"op": "set", "ref": "Camera", "props": {"CFrame": c, "FieldOfView": 70}}));
+		let (width, height) = (96, 72);
+		let view = ViewRequest { width, height, camera: spec, ..Default::default() };
+		let mut frames = Vec::new();
+		for time in [0.5f32, 1.0] {
+			let stepped = ok(&mut server, json!({"op": "step", "time": time}));
+			assert_eq!(stepped["time"], json!(time));
+			let reply = ok(&mut server, json!({"op": "render", "view": {"width": width, "height": height}, "out": {"file": dir.join(format!("api-{time}.png"))}}));
+			assert_eq!(reply["time"], json!(time));
+			let file = dir.join(format!("at-{time}.rbxl"));
+			ok(&mut server, json!({"op": "save", "path": file}));
+			let reference = rendered_at(&server, &file, &view, &dir.join(format!("job-{time}")), Some(time));
+			let api = pixels(&reply);
+			assert!(api == reference, "at {time} s the API's frame differs from r-object render --time's ({} of {} bytes)", api.iter().zip(&reference).filter(|(x, y)| x != y).count(), api.len());
+			frames.push(api);
+		}
+		assert!(frames[0] != frames[1], "the particles moved between 0.5 and 1 s");
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

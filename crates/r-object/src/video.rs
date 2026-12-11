@@ -2258,46 +2258,10 @@ impl Encoder {
 			}
 			_ => {
 				let ffmpeg = ffmpeg.context("no ffmpeg")?;
-				let listed = ffmpeg_encoders(ffmpeg)?;
-				let choice = std::env::var("R_OBJECT_VIDEO_ENCODER").unwrap_or_else(|_| "auto".into());
-				let name = video_encoder(format, ffmpeg, &listed, width, height, frames, &choice)?;
 				let target = out.join(format.file_name());
 				let temporary = crate::output::temporary_of(&target);
-				let rate = format!("{}", (fps * 1000.0).round() / 1000.0);
-				let mut command = Command::new(ffmpeg);
-				r_object_assets::hide_api_key(&mut command);
 				let nv12 = format == VideoFormat::Mp4;
-				command.args(["-hide_banner", "-nostats", "-loglevel", "error", "-y", "-filter_threads", "2", "-f", "rawvideo", "-pix_fmt", if nv12 { "nv12" } else { "rgba" }, "-s", &format!("{width}x{height}"), "-framerate", &rate]);
-				if nv12 {
-					command.args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "iec61966-2-1", "-color_range", "tv", "-chroma_sample_location", "center"]);
-				}
-				command.args(["-i", "-"]);
-				match (format, name) {
-					(VideoFormat::Mp4, "libx264") => command.args(x264_arguments(width, height)),
-					(VideoFormat::Mp4, "h264_nvenc") => { nvenc_options(&mut command); &mut command },
-					(VideoFormat::Mp4, other) => command.args(["-c:v", other, "-b:v", "8M", "-pix_fmt", "yuv420p"]),
-					(VideoFormat::Webm, "libvpx-vp9") => command.args(["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-crf", "30", "-b:v", "0", "-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1", "-auto-alt-ref", "0"]),
-					(VideoFormat::Webm, other) => command.args(["-c:v", other, "-pix_fmt", "yuva420p", "-crf", "10", "-b:v", "4M", "-auto-alt-ref", "0"]),
-					(_, _) => command.args(["-filter_complex", "[0:v]split[a][b];[a]palettegen=stats_mode=diff:reserve_transparent=1[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle:alpha_threshold=128", "-loop", "0"]),
-				};
-				let muxer = match format {
-					VideoFormat::Mp4 => "mp4",
-					VideoFormat::Webm => "webm",
-					_ => "gif",
-				};
-				if format == VideoFormat::Mp4 {
-					command.args(["-movflags", "+faststart", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "iec61966-2-1", "-color_range", "tv", "-chroma_sample_location", "center"]);
-				}
-				command.args(["-f", muxer]).arg(&temporary).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-				let input = encoder_input(&mut command);
-				below_normal(&mut command);
-				let mut child = command.spawn().with_context(|| format!("starting {}", ffmpeg.display()))?;
-				let mut stderr = child.stderr.take().context("ffmpeg's stderr")?;
-				let errors = std::thread::spawn(move || {
-					let mut text = String::new();
-					let _ = std::io::Read::read_to_string(&mut stderr, &mut text);
-					text
-				});
+				let FfmpegStarted { child, input, errors, name } = start_ffmpeg(format, ffmpeg, &temporary, (width, height), fps, frames, nv12)?;
 				Ok(Encoder::Ffmpeg { child, input, errors, temporary, target, name: name.to_string(), nv12 })
 			}
 		}
@@ -2541,17 +2505,174 @@ impl Encoder {
 					}
 				}
 				drop(stdin);
-				let status = child.wait()?;
-				let errors = errors.join().unwrap_or_default();
-				if !status.success() || broken.is_some() {
-					let _ = std::fs::remove_file(&temporary);
-					bail!("ffmpeg ({name}) failed: {}{}", errors.trim().lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" / "), broken.map(|error| format!(" / {error:#}")).unwrap_or_default());
-				}
-				std::fs::rename(&temporary, &target).with_context(|| format!("writing {}", target.display()))?;
+				finish_ffmpeg(&mut child, errors, &temporary, &target, &name, broken)?;
 				name
 			}
 		};
 		Ok(EncodedVideo { name, profile, thumbnails: kept, brightness, readback_ms, copies: copies.finish(), pending_mp4 })
+	}
+}
+
+/// An ffmpeg started on a clip's raw frames ([`start_ffmpeg`]): the process, the pipe to it where r-object made one
+/// ([`encoder_input`]; else its stdin), the thread reading what it says, and its encoder.
+struct FfmpegStarted {
+	child: std::process::Child,
+	input: Option<std::fs::File>,
+	errors: std::thread::JoinHandle<String>,
+	name: &'static str,
+}
+
+/// Starts ffmpeg encoding `format` (MP4, WebM or GIF) into `temporary` from raw frames of `width` x `height` on its
+/// stdin: NV12 (a clip's MP4) or RGBA, which an MP4 converts to BT.709 limited range as the clips' NV12 is.
+fn start_ffmpeg(format: VideoFormat, ffmpeg: &Path, temporary: &Path, (width, height): (u32, u32), fps: f32, frames: usize, nv12: bool) -> Result<FfmpegStarted> {
+	let listed = ffmpeg_encoders(ffmpeg)?;
+	let choice = std::env::var("R_OBJECT_VIDEO_ENCODER").unwrap_or_else(|_| "auto".into());
+	let name = video_encoder(format, ffmpeg, &listed, width, height, frames, &choice)?;
+	let rate = format!("{}", (fps * 1000.0).round() / 1000.0);
+	let mut command = Command::new(ffmpeg);
+	r_object_assets::hide_api_key(&mut command);
+	command.args(["-hide_banner", "-nostats", "-loglevel", "error", "-y", "-filter_threads", "2", "-f", "rawvideo", "-pix_fmt", if nv12 { "nv12" } else { "rgba" }, "-s", &format!("{width}x{height}"), "-framerate", &rate]);
+	if nv12 {
+		command.args(["-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "iec61966-2-1", "-color_range", "tv", "-chroma_sample_location", "center"]);
+	}
+	command.args(["-i", "-"]);
+	if format == VideoFormat::Mp4 && !nv12 {
+		command.args(["-vf", "scale=out_color_matrix=bt709:out_range=tv"]);
+	}
+	match (format, name) {
+		(VideoFormat::Mp4, "libx264") => command.args(x264_arguments(width, height)),
+		(VideoFormat::Mp4, "h264_nvenc") => { nvenc_options(&mut command); &mut command },
+		(VideoFormat::Mp4, other) => command.args(["-c:v", other, "-b:v", "8M", "-pix_fmt", "yuv420p"]),
+		(VideoFormat::Webm, "libvpx-vp9") => command.args(["-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-crf", "30", "-b:v", "0", "-deadline", "realtime", "-cpu-used", "8", "-row-mt", "1", "-auto-alt-ref", "0"]),
+		(VideoFormat::Webm, other) => command.args(["-c:v", other, "-pix_fmt", "yuva420p", "-crf", "10", "-b:v", "4M", "-auto-alt-ref", "0"]),
+		(_, _) => command.args(["-filter_complex", "[0:v]split[a][b];[a]palettegen=stats_mode=diff:reserve_transparent=1[p];[b][p]paletteuse=dither=bayer:bayer_scale=4:diff_mode=rectangle:alpha_threshold=128", "-loop", "0"]),
+	};
+	let muxer = match format {
+		VideoFormat::Mp4 => "mp4",
+		VideoFormat::Webm => "webm",
+		_ => "gif",
+	};
+	if format == VideoFormat::Mp4 {
+		command.args(["-movflags", "+faststart", "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "iec61966-2-1", "-color_range", "tv", "-chroma_sample_location", "center"]);
+	}
+	command.args(["-f", muxer]).arg(temporary).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
+	let input = encoder_input(&mut command);
+	below_normal(&mut command);
+	let mut child = command.spawn().with_context(|| format!("starting {}", ffmpeg.display()))?;
+	let mut stderr = child.stderr.take().context("ffmpeg's stderr")?;
+	let errors = std::thread::spawn(move || {
+		let mut text = String::new();
+		let _ = std::io::Read::read_to_string(&mut stderr, &mut text);
+		text
+	});
+	Ok(FfmpegStarted { child, input, errors, name })
+}
+
+/// The last lines ffmpeg said, on one line.
+fn ffmpeg_said(errors: &str) -> String {
+	errors.trim().lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join(" / ")
+}
+
+/// Waits for an ffmpeg whose input is closed and puts its file in place; removes it when ffmpeg failed or its input
+/// broke (`broken`), saying why.
+fn finish_ffmpeg(child: &mut std::process::Child, errors: std::thread::JoinHandle<String>, temporary: &Path, target: &Path, name: &str, broken: Option<anyhow::Error>) -> Result<()> {
+	let status = child.wait()?;
+	let errors = errors.join().unwrap_or_default();
+	if !status.success() || broken.is_some() {
+		let _ = std::fs::remove_file(temporary);
+		bail!("ffmpeg ({name}) failed: {}{}", ffmpeg_said(&errors), broken.map(|error| format!(" / {error:#}")).unwrap_or_default());
+	}
+	std::fs::rename(temporary, target).with_context(|| format!("writing {}", target.display()))?;
+	Ok(())
+}
+
+/// A video fed one RGBA frame at a time by a caller that draws them itself (`r-object scene`'s recordings): ffmpeg's
+/// stdin, with a clip's encoder and arguments ([`start_ffmpeg`]). Dropped unfinished, its ffmpeg is stopped and its
+/// partial file removed.
+pub struct FrameRecorder {
+	child: std::process::Child,
+	input: Option<Box<dyn Write + Send>>,
+	errors: Option<std::thread::JoinHandle<String>>,
+	temporary: PathBuf,
+	target: PathBuf,
+	name: &'static str,
+	size: (u32, u32),
+	frames: usize,
+}
+
+impl FrameRecorder {
+	/// Starts `ffmpeg` writing `format` (MP4, WebM or GIF) to `target` at `fps` frames a second, from frames of `size`
+	/// (even sizes for MP4 and WebM).
+	pub fn start(format: VideoFormat, ffmpeg: &Path, target: &Path, size: (u32, u32), fps: f32) -> Result<Self> {
+		if !format.needs_ffmpeg() {
+			bail!("a recording is an MP4, WebM or GIF, not {format:?}");
+		}
+		if format != VideoFormat::Gif && (!size.0.is_multiple_of(2) || !size.1.is_multiple_of(2)) {
+			bail!("an MP4 or WebM takes even sizes, not {} x {}", size.0, size.1);
+		}
+		let temporary = output::temporary_of(target);
+		let FfmpegStarted { mut child, input, errors, name } = start_ffmpeg(format, ffmpeg, &temporary, size, fps, 0, false)?;
+		let input: Box<dyn Write + Send> = match input {
+			Some(file) => Box::new(file),
+			None => Box::new(child.stdin.take().context("ffmpeg's stdin")?),
+		};
+		Ok(Self { child, input: Some(input), errors: Some(errors), temporary, target: target.to_path_buf(), name, size, frames: 0 })
+	}
+
+	/// The ffmpeg encoder writing it (libx264, libvpx-vp9, gif).
+	pub fn encoder(&self) -> &'static str {
+		self.name
+	}
+
+	pub fn frames(&self) -> usize {
+		self.frames
+	}
+
+	pub fn size(&self) -> (u32, u32) {
+		self.size
+	}
+
+	/// Appends one frame, its RGBA rows top first. An error ends the recording, with what ffmpeg said.
+	pub fn write(&mut self, rgba: &[u8]) -> Result<()> {
+		let (width, height) = self.size;
+		if rgba.len() != width as usize * height as usize * 4 {
+			bail!("a frame of {} bytes is not {width} x {height} RGBA", rgba.len());
+		}
+		let input = self.input.as_mut().context("the recording stopped")?;
+		if let Err(error) = input.write_all(rgba) {
+			self.input = None;
+			let _ = self.child.kill();
+			let _ = self.child.wait();
+			let said = self.errors.take().and_then(|errors| errors.join().ok()).unwrap_or_default();
+			bail!("ffmpeg ({}) stopped: {} / {error}", self.name, ffmpeg_said(&said));
+		}
+		self.frames += 1;
+		Ok(())
+	}
+
+	/// Closes ffmpeg's input, waits for it and puts the file in place; the frames written.
+	pub fn finish(mut self) -> Result<usize> {
+		if self.frames == 0 {
+			bail!("no frames were recorded");
+		}
+		drop(self.input.take().context("the recording stopped")?);
+		let errors = self.errors.take().context("the recording stopped")?;
+		let finished = finish_ffmpeg(&mut self.child, errors, &self.temporary, &self.target, self.name, None);
+		// in place or removed either way: nothing for drop to remove
+		self.temporary.clear();
+		finished.map(|()| self.frames)
+	}
+}
+
+impl Drop for FrameRecorder {
+	fn drop(&mut self) {
+		if self.temporary.as_os_str().is_empty() {
+			return;
+		}
+		drop(self.input.take());
+		let _ = self.child.kill();
+		let _ = self.child.wait();
+		let _ = std::fs::remove_file(&self.temporary);
 	}
 }
 

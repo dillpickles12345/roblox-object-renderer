@@ -101,7 +101,7 @@ An error reply has `code` and `message`, plus whichever of these apply:
 | `bad_value` | The value does not convert to the property's type |
 | `read_only` | The property is computed or not saved (`Mass`, `ClassName`), or a `destroy` or `Parent` of the root or a service (Workspace, Lighting, MaterialService, ..) |
 | `cycle` | A parent would be its own descendant |
-| `io` | A file could not be read or written |
+| `io` | A file could not be read or written, or ffmpeg is missing or stopped (`record_start`: the `hint` says how to get it) |
 | `load_failed` | The bytes are not a model or place file |
 | `render_failed` | The GPU could not draw |
 | `missing_assets` | A `strict` render had an asset it could not get |
@@ -173,8 +173,12 @@ Some names are **derived**: they are not stored but converted on the way in and 
 | `batch` | `ops`, `atomic` | `results`; on error, `index` |
 | `load` | `path` or `bytes` (base64), `parent`, `mode`: `add` or `replace` | `refs` of what came in, `items`: `{ref, name, class}` |
 | `save` | `path` and/or `format` (`rbxm`, `rbxmx`, `rbxl`, `rbxlx`), `refs` (default the whole scene), `out: "base64"` | `path`, `bytes`, or `data` |
-| `render` | `view`, `camera`, `stream`, `exact`, `strict`, `out` | `file` or `data`, `width`, `height`, `camera`, `generation`, `stats`, `warnings` |
+| `render` | `view`, `camera`, `stream`, `exact`, `strict`, `out` | `file` or `data` and `format`, `width`, `height`, `camera`, `generation`, `stats`, `warnings`; `time` once stepped, `recording` while the stream records |
 | `pick` | `points` `[[x, y], ..]`, `stream` | `hits`: `{ref, name, class, path, position, distance}` or `null` (sky) |
+| `record_start` | `out` (a `.mp4`, `.webm` or `.gif` path), `view` (as `render`'s), `fps` (30), `camera`, `stream` | `file`, `fps`, `width`, `height`, `encoder` |
+| `record_frame` | `camera`, `stream`, `exact`, `strict` | as `render`, without an image |
+| `record_stop` | `stream` | `file`, `frames`, `duration` (seconds), `fps`, `width`, `height`, `encoder` |
+| `step` | `dt` (seconds on) or `time` (the moment) | `time` |
 | `stats` | | `instances`, `parts`, `generation`, `streams`, `frames`, `renderer` (memory) |
 | `release` | | Lets go now of what a quiet process lets go of (see "Wire protocol") |
 | `close` | | Drops the scene, and its renders in the default place |
@@ -228,7 +232,13 @@ If any op would fail, nothing is applied. An atomic batch holds only `create`, `
     and one with `components` a cFrame.
 - `out`:
   - `{"file": path}`
-  - `{"base64": true}`: the PNG in `data`.
+  - `{"base64": true}`: the PNG in `data` (base64), and `"format": "png"`: the same bytes `{"file": ..}` writes. A
+    client or an AI gets the image without a file.
+  - `{"base64": true, "format": "rgba"}`: the raw pixels in `data`, `width` x `height` x 4 bytes (R, G, B, A), rows top
+    first, and `"format": "rgba"`.
+  - An image in `data` is at most 64 MiB before base64 (`MAX_INLINE`, a 4096 x 4096 RGBA frame), and a third more on the
+    line. An RGBA frame over it is refused with `bad_request` before it is drawn, a PNG over it after; write those to a
+    file. A 1920 x 1080 RGBA frame is 8.3 MB (11 MB on the line); its PNG is usually far smaller.
   - `{"none": true}`: timings and picking only.
   - Default: `<state dir>/scene/<pid>/frame-<n>.png` (or `<temp>/r-object-scene/<pid>/`, see `--state-dir`). Only the newest 8 are kept. A scene's are deleted when it is
     closed, and the folder when the process ends.
@@ -242,6 +252,53 @@ If any op would fail, nothing is applied. An atomic batch holds only `create`, `
   scene would, frame after frame. `warnings` then holds one short line about them too:
   `2 assets missing offline: rbxassetid://1, rbxassetid://2 (see stats.missing)`.
 - `stats.ms` splits the time into walk (scene to draw list), warm (asset loads), gpu, encode and total.
+
+### record_start, record_frame, record_stop
+
+A recording turns a stream's frames into a video, as `r-object video` encodes its clips: each frame's pixels go into
+ffmpeg's stdin while the next one is drawn, with `r-object video`'s encoder and arguments (libx264 for an MP4, VP9 with alpha
+for a WebM, one palette for a GIF). ffmpeg is found as `r-object video` finds it (`R_OBJECT_FFMPEG`, the PATH, winget's
+Gyan.FFmpeg); without it `record_start` fails with `io` and a `hint`.
+
+- `record_start` takes `out`, the video's path (its extension names the format: `.mp4`, `.webm`, `.gif`), the `view`
+  (`width` and `height` required; even for an MP4 or a WebM), `fps` (30; at most 240), the `stream` (default `main`) and
+  a `camera` (any form `render` takes).
+- From then on, **every frame the stream draws** goes in: each `render` on it, whatever its `out`, and each
+  `record_frame`, which is a render without an image (`out: {"none": true}`). A frame names no `view` (the recording's is
+  used) or one of the same size; another size is refused with `bad_request`. A frame naming no `camera` uses the
+  recording's, else the CurrentCamera. The reply says `recording: {file, frames}`.
+- `record_stop` closes ffmpeg's input, waits for it and puts the video in place (written beside it as a temporary
+  until then). `duration` is `frames / fps`. A recording stopped without frames is discarded with `bad_request`.
+- Each stream records on its own, so a scene can record a main view and a thumbnail at once; one stream holds one
+  recording. A recording not stopped (its scene closed, the process ended) is discarded and leaves no file.
+- A frame is put in the video as it is drawn: a client that wants motion moves things (and the clock: `step`) between
+  frames. The video's time is the frame count over `fps`, whatever time the frames took to draw.
+
+```json
+{"id": 1, "op": "record_start", "out": "spin.mp4", "fps": 30, "view": {"width": 640, "height": 360}}
+{"id": 2, "op": "set", "ref": "Camera", "props": {"CFrame": {"lookAt": {"eye": [10, 4, 0], "target": [0, 1, 0]}}}}
+{"id": 3, "op": "record_frame"}
+{"id": 4, "op": "record_stop"}
+{"id": 4, "ok": true, "file": "/work/spin.mp4", "frames": 1, "duration": 0.033333, "fps": 30.0, "width": 640, "height": 360, "encoder": "libx264"}
+```
+
+### step
+
+A scene starts as a **still**: it is drawn as `r-object render` draws its saved file, its emitters showing no particles.
+`step` starts its clock: `{"dt": s}` moves it on, `{"time": s}` sets it. From then on every frame is drawn as
+`r-object render --time <time>` draws the saved file ([playback.md](playback.md)): a playback that changes nothing, at the
+scene's moment, from the frame's camera. What moves with the clock:
+
+- ParticleEmitters, and the Fire, Smoke and Sparkles r-object draws as emitters: what each enabled one has emitted since time 0 (its Rate, Lifetime, Speed, Acceleration, Drag,
+  flipbooks, size and colour over life). An emitter made later, or set Enabled later, is drawn as having run since 0:
+  the scene keeps no record of when it changed.
+- Beams: TextureSpeed scrolls their texture.
+- The sky's stars twinkle.
+
+What does not: parts (no physics; move them with `set`), tweens and animations (the API has none; set the values), and a
+Trail (it draws the path its attachments took, and the scene keeps no record of how they moved: it is drawn as one that
+has not moved). A stepped scene's frames are drawn exactly (as with
+`exact`: its history changes every frame) and the reply carries `time`.
 
 ### pick
 
@@ -276,6 +333,15 @@ world point on the surface under the pixel, and `distance` is its distance from 
     without a usable camera warns, `{"instance": "Camera"}` too; a camera without a mode; kept frames name their
     missing assets as exact frames do, with one line in `warnings`.
   - `get` of `all` with defaults; enum names and a brief `describe`; `items` of `load` and `find`; no -0 in replies.
+- `scene_server`, images, recordings and time:
+  - A frame in the reply (`base64`) is the file render's PNG byte for byte, its RGBA the file's pixels; an RGBA frame
+    over the limit is refused before it is drawn.
+  - A recording takes ten frames of a moving ball, renders and record_frames alike; ffprobe reads the MP4 as ten
+    frames at the recording's size, and nothing else is left beside it. Recording errors: no ffmpeg (`io` and a hint),
+    a bad extension, odd size, fps or no `out`, stopping or framing a stream that is not recording, a recording stopped
+    without frames (nothing left).
+  - `step` moves the clock; a stepped scene with a ParticleEmitter draws, at 0.5 s and 1 s, what `job::run` draws of
+    its saved file with a playback at that time, pixel for pixel, and its particles move between the two.
 - `crates/r-object/tests/scene_protocol.rs`: the binary over stdin, with the same scene saved and drawn by
   `r-object render --no-service`. The two PNGs are compared byte for byte, lines without `"op"` still reach the worker, and a
   line that is not JSON gets the scene protocol's reply.
