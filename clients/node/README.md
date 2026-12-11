@@ -44,7 +44,16 @@ await game.close();
   ffmpeg; `await clip.stop()` finishes it and gives `{ file, frames, duration, .. }`. `await using clip = ..` stops it
   at the end of the block where Node has `Symbol.asyncDispose`.
 - Time: `await game.step(1 / 30)` moves the scene's clock on (`game.step({ time: 2 })` sets it): particles, beam
-  textures and stars are drawn at that moment from then on. Parts move only when you set them.
+  textures and stars are drawn at that moment from then on, and tweens and animations move to it. Parts move only when
+  you set them, tween them or animate them.
+- Tweens, as TweenService: `const tween = game.tween(part, TweenInfo.new(1, Enum.EasingStyle.Bounce), { Position:
+  Vector3.new(0, 6, 0) })`, then `await tween.play()` starts it at the scene's clock and `await tween.cancel()` stops it
+  where it is (`TweenInfo.new(time, easingStyle, easingDirection, repeatCount, reverses, delayTime)`; a number alone is
+  a time).
+- Animations: `const track = await humanoid.animate(sequence, { looped, speed, weight, fade })` plays a
+  KeyframeSequence (an instance in the scene, or a .rbxm path) on a rig (a Model, or its Humanoid or
+  AnimationController); `await track.stop({ fade })`. What a tween or an animation moves is dropped from the client's
+  copy at each step: read it with `await inst.get(..)`.
 - Errors reject with `RObjectError` (`code`, `hint`, `ref`, `property`, `index`). A write holding `NaN` or an infinity throws
   `bad_value` at once (JSON has no form for them), and a reply that names no waiting request fails the oldest one.
 

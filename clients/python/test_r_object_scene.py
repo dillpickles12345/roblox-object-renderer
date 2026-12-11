@@ -17,7 +17,7 @@ import unittest
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import r_object_scene
-from r_object_scene import CFrame, Color3, Enum, Instance, RObjectError, Scene, Vector3
+from r_object_scene import CFrame, Color3, Enum, Instance, RObjectError, Scene, TweenInfo, Vector3
 
 
 class FakeRObject:
@@ -251,6 +251,59 @@ class WireTests(unittest.TestCase):
 		game.close()
 
 
+	def test_tweens_and_animations_on_the_wire(self):
+		def answer(request):
+			if request["op"] == "tween":
+				return {"tween": "tween:1"}
+			if request["op"] == "tween_cancel":
+				return {"state": "Cancelled"}
+			if request["op"] == "animate":
+				return {"track": "track:2", "length": 1.0, "looped": True}
+			if request["op"] == "animate_stop":
+				return {"state": "Stopped"}
+			if request["op"] == "step":
+				return {"time": request.get("time", request.get("dt"))}
+			if request["op"] == "get":
+				return {"props": {"Position": {"Vector3": [0, 3, 0]}}, "defaulted": []}
+			return {}
+
+		game, fake = opened(answer)
+		part = Instance.new("Part", game.Workspace, Position=Vector3.new(0, 1, 0))
+		info = TweenInfo.new(2, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, 1, True, 0.5)
+		tween = game.tween(part, info, {"Position": Vector3.new(0, 5, 0), "Transparency": 0.5})
+		self.assertEqual((fake.ops(), tween.PlaybackState), (["hello", "new"], "Begin"), "made, not played")
+		tween.Play()
+		self.assertEqual(fake.ops()[-2:], ["batch", "tween"])
+		sent = fake.sent[-1]
+		self.assertEqual({key: sent[key] for key in ("ref", "time", "style", "direction", "repeat", "reverses", "delay")}, {"ref": part.Ref, "time": 2, "style": "Sine", "direction": "InOut", "repeat": 1, "reverses": True, "delay": 0.5})
+		self.assertEqual(sent["props"], {"Position": {"Vector3": [0.0, 5.0, 0.0]}, "Transparency": 0.5})
+		self.assertEqual(tween.PlaybackState, "Playing")
+		# what the tween moves is read from r-object again, after each step too
+		game.step(0.5)
+		self.assertEqual(part.Position, Vector3.new(0, 3, 0))
+		self.assertEqual(fake.ops()[-1], "get")
+		game.step(0.5)
+		part.Position
+		self.assertEqual(fake.ops()[-2:], ["step", "get"])
+		self.assertEqual(tween.Cancel().PlaybackState, "Cancelled")
+		self.assertEqual(fake.sent[-1]["tween"], "tween:1")
+		# a time alone is a TweenInfo of that time, Quad Out
+		game.tween(part, 0.25, {"Transparency": 1}).play()
+		self.assertEqual({key: fake.sent[-1][key] for key in ("time", "style", "direction", "repeat", "reverses", "delay")}, {"time": 0.25, "style": "Quad", "direction": "Out", "repeat": 0, "reverses": False, "delay": 0})
+		# an animation: a KeyframeSequence instance or a file
+		rig = Instance.new("Model", game.Workspace)
+		sequence = Instance.new("KeyframeSequence", rig)
+		track = rig.animate(sequence, looped=True, speed=2)
+		self.assertEqual({key: fake.sent[-1][key] for key in ("op", "ref", "animation", "looped", "speed")}, {"op": "animate", "ref": rig.Ref, "animation": sequence.Ref, "looped": True, "speed": 2})
+		self.assertNotIn("weight", fake.sent[-1])
+		self.assertEqual((track.Length, track.Looped, track.IsPlaying), (1.0, True, True))
+		self.assertFalse(track.Stop(fade=0).IsPlaying)
+		self.assertEqual(fake.sent[-1], {"op": "animate_stop", "track": "track:2", "fade": 0, "id": fake.sent[-1]["id"]})
+		rig.animate("wave.rbxm")
+		self.assertEqual(fake.sent[-1]["animation"], os.path.abspath("wave.rbxm"))
+		game.close()
+
+
 class ValueTests(unittest.TestCase):
 	def close(self, a, b):
 		for x, y in zip(a, b):
@@ -339,6 +392,37 @@ class RObjectTests(unittest.TestCase):
 			probed = subprocess.run([ffprobe, "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames,width,height", "-of", "json", video], capture_output=True, text=True, check=True)
 			stream = json.loads(probed.stdout)["streams"][0]
 			self.assertEqual((int(stream["nb_read_frames"]), stream["width"], stream["height"]), (10, 64, 48))
+
+	def test_a_tween_and_an_animation(self):
+		with Scene.open(offline=True) as game:
+			block = Instance.new("Part", game.Workspace, Name="Block", Position=Vector3.new(0, 1, 0))
+			tween = game.tween(block, TweenInfo.new(1, Enum.EasingStyle.Linear), {"Transparency": 1, "Position": Vector3.new(0, 5, 0)}).Play()
+			game.step(0.5)
+			# played at 0, drawn a frame's step (1/60 s) in, as a Roblox client draws the frame it is played in
+			self.assertAlmostEqual(block.Transparency, 0.5 + 1 / 60, places=4)
+			self.assertAlmostEqual(block.Position.Y, 1 + 4 * (0.5 + 1 / 60), places=4)
+			self.assertEqual(tween.Cancel().PlaybackState, "Cancelled")
+			game.step(1)
+			self.assertAlmostEqual(block.Transparency, 0.5 + 1 / 60, places=4)
+			# a two-part rig and a two-keyframe sequence: the arm a quarter turn about Z at 1 s, half of it at 0.5 s
+			rig = Instance.new("Model", game.Workspace, Name="Rig")
+			root = Instance.new("Part", rig, Name="Root", Anchored=True, Position=Vector3.new(0, 5, 0))
+			arm = Instance.new("Part", rig, Name="Arm", Size=Vector3.new(1, 3, 1))
+			Instance.new("Motor6D", root, Part0=root, Part1=arm, C0=CFrame.new(1, 0, 0), C1=CFrame.new(0, 1.5, 0))
+			controller = Instance.new("AnimationController", rig)
+			wave = Instance.new("KeyframeSequence", rig, Loop=False)
+			for time, pose in ((0, CFrame.new()), (1, CFrame.Angles(0, 0, math.pi / 2))):
+				keyframe = Instance.new("Keyframe", wave, Time=time)
+				Instance.new("Pose", Instance.new("Pose", keyframe, Name="Root"), Name="Arm", CFrame=pose, EasingStyle=Enum.PoseEasingStyle.Linear)
+			track = controller.animate(wave)
+			self.assertEqual((track.Length, track.Looped), (1.0, False))
+			game.step(0.5)
+			expected = CFrame.new(0, 5, 0) * CFrame.new(1, 0, 0) * CFrame.Angles(0, 0, math.pi / 4) * CFrame.new(0, 1.5, 0).Inverse()
+			for got, want in zip(arm.CFrame.GetComponents(), expected.GetComponents()):
+				self.assertAlmostEqual(got, want, places=4)
+			track.Stop(fade=0)
+			for got, want in zip(arm.Position, (1, 3.5, 0)):
+				self.assertAlmostEqual(got, want, places=4)
 
 
 if __name__ == "__main__":

@@ -24,7 +24,7 @@ from collections import OrderedDict, deque
 
 PROTOCOL = 1
 
-__all__ = ["Scene", "Instance", "Vector3", "Vector2", "Color3", "CFrame", "UDim2", "Enum", "EnumItem", "EnumValue", "BrickColor", "RObjectError", "Hit", "Recording", "StdioTransport", "find_r_object", "look_at"]
+__all__ = ["Scene", "Instance", "Vector3", "Vector2", "Color3", "CFrame", "UDim2", "Enum", "EnumItem", "EnumValue", "BrickColor", "TweenInfo", "Tween", "AnimationTrack", "RObjectError", "Hit", "Recording", "StdioTransport", "find_r_object", "look_at"]
 
 
 class RObjectError(Exception):
@@ -604,6 +604,88 @@ class Recording:
 			pass
 
 
+def _enum_name(item):
+	"""An enum item's name for the wire: an EnumItem's or EnumValue's Name, or a string as given."""
+	if isinstance(item, (EnumItem, EnumValue)):
+		return item.Name if item.Name else int(item.Value)
+	return item
+
+
+class TweenInfo:
+	"""Roblox's TweenInfo: TweenInfo.new(time, easingStyle, easingDirection, repeatCount, reverses, delayTime), with
+	TweenInfo's defaults (1 s, Quad, Out). Styles and directions are Enum items or their names."""
+
+	__slots__ = ("Time", "EasingStyle", "EasingDirection", "RepeatCount", "Reverses", "DelayTime")
+
+	def __init__(self, time=1.0, easingStyle=None, easingDirection=None, repeatCount=0, reverses=False, delayTime=0.0):
+		self.Time = time
+		self.EasingStyle = easingStyle if easingStyle is not None else Enum.EasingStyle.Quad
+		self.EasingDirection = easingDirection if easingDirection is not None else Enum.EasingDirection.Out
+		self.RepeatCount, self.Reverses, self.DelayTime = repeatCount, reverses, delayTime
+
+	@classmethod
+	def new(cls, *args, **kwargs):
+		return cls(*args, **kwargs)
+
+	def __repr__(self):
+		return f"TweenInfo({self.Time}, {self.EasingStyle}, {self.EasingDirection}, {self.RepeatCount}, {self.Reverses}, {self.DelayTime})"
+
+	def _json(self):
+		return {"time": self.Time, "style": _enum_name(self.EasingStyle), "direction": _enum_name(self.EasingDirection), "repeat": self.RepeatCount, "reverses": bool(self.Reverses), "delay": self.DelayTime}
+
+
+class Tween:
+	"""A tween (Scene.tween, as TweenService:Create): `Play()` starts it at the scene's clock and r-object moves its properties
+	as `step` moves the clock; `Cancel()` stops it where it is. `PlaybackState`: "Begin", "Playing", "Completed" or
+	"Cancelled" (as last told: Play, Cancel)."""
+
+	def __init__(self, scene, instance, info, props):
+		self._scene, self.Instance, self.TweenInfo, self._props = scene, instance, info, dict(props)
+		self.PlaybackState = "Begin"
+		self._id = None
+
+	def Play(self):
+		request = dict(self.TweenInfo._json(), op="tween", ref=self.Instance._ref, props={name: encode(value) for name, value in self._props.items()})
+		self._id = self._scene._call(request)["tween"]
+		self.PlaybackState = "Playing"
+		self._scene._moving(self.Instance, self._props)
+		return self
+
+	def Cancel(self):
+		if self._id is not None:
+			self.PlaybackState = self._scene._call({"op": "tween_cancel", "tween": self._id})["state"]
+		return self
+
+	play, cancel = Play, Cancel
+
+	def __repr__(self):
+		return f"Tween({self.Instance!r}, {self.TweenInfo!r}, {self.PlaybackState})"
+
+
+class AnimationTrack:
+	"""A KeyframeSequence playing on a rig (Instance.animate): r-object poses the rig's joints as `step` moves the clock.
+	`Stop(fade)` fades it out (0.1 s, as AnimationTrack:Stop). `Length`, `Looped` as r-object read them."""
+
+	def __init__(self, scene, reply):
+		self._scene = scene
+		self._id = reply["track"]
+		self.Length, self.Looped = reply.get("length"), reply.get("looped")
+		self.IsPlaying = True
+
+	def Stop(self, fade=None):
+		request = {"op": "animate_stop", "track": self._id}
+		if fade is not None:
+			request["fade"] = fade
+		self.IsPlaying = self._scene._call(request)["state"] != "Stopped"
+		self._scene._forget()
+		return self
+
+	stop = Stop
+
+	def __repr__(self):
+		return f"AnimationTrack({self._id}, {self.Length} s{', looped' if self.Looped else ''})"
+
+
 class Hit:
 	"""What `pick` found at a pixel: the Instance, the world point on its surface, its distance from the camera."""
 
@@ -656,6 +738,10 @@ class Scene:
 		self._done = threading.Condition()
 		self._closed = False
 		self._instances = {}
+		# what tweens and animations move, whose copies go stale as the clock moves: properties by instance ref, and
+		# whether a rig is animated (every part's CFrame then)
+		self._tweened = {}
+		self._animated = False
 		self.warnings = []
 		self.adapter = None
 		threading.Thread(target=self._read, daemon=True).start()
@@ -885,13 +971,45 @@ class Scene:
 
 	def step(self, dt=None, time=None):
 		"""Moves the scene's clock by `dt` seconds (or to `time`): its emitters, beams and stars are drawn at that moment
-		from then on (docs/scene.md "step"). Returns the new time."""
+		from then on, and its tweens and animations move to it (docs/scene.md "step"). Returns the new time."""
 		request = {"op": "step"}
 		if time is not None:
 			request["time"] = time
 		else:
 			request["dt"] = dt
-		return self._call(request)["time"]
+		reply = self._call(request)
+		self._forget()
+		return reply["time"]
+
+	def tween(self, instance, info, props):
+		"""TweenService:Create(instance, info, props): a Tween to `Play()` (`info`: a TweenInfo, or its time in seconds).
+
+			tween = game.tween(part, TweenInfo.new(1, Enum.EasingStyle.Bounce), {"Position": Vector3.new(0, 1, 0)})
+			tween.Play()
+			game.step(0.5)
+		"""
+		if not isinstance(info, TweenInfo):
+			info = TweenInfo(info)
+		return Tween(self, instance, info, props)
+
+	def _moving(self, instance, names):
+		"""Notes properties a tween moves: their copies are dropped now and at each step."""
+		moved = self._tweened.setdefault(instance._ref, set())
+		for name in names:
+			moved.update(("CFrame", "Position", "Orientation", "Rotation") if name in ("CFrame", "Position", "Orientation", "Rotation") else (name,))
+		self._forget()
+
+	def _forget(self):
+		"""Drops the copies of what tweens and animations move, so they are read from r-object again."""
+		for ref, names in self._tweened.items():
+			instance = self._instances.get(ref)
+			if instance is not None:
+				for name in names:
+					instance._props.pop(name, None)
+		if self._animated:
+			for instance in self._instances.values():
+				for name in ("CFrame", "Position", "Orientation", "Rotation"):
+					instance._props.pop(name, None)
 
 	def pick(self, x, y, stream=None):
 		"""What is drawn at pixel (x, y) of the last frame: a Hit, or None for the sky."""
@@ -1046,6 +1164,19 @@ class Instance:
 
 	def SetAttribute(self, name, value):
 		self._scene._enqueue({"op": "set", "ref": self._ref, "attributes": {name: encode(value)}})
+
+	def animate(self, animation, looped=None, speed=None, weight=None, fade=None):
+		"""Plays a KeyframeSequence on this rig (a Model, or its Humanoid, AnimationController or Animator) from the
+		scene's clock, as Animator:LoadAnimation(..):Play(fade, weight, speed) does: `animation` is a KeyframeSequence
+		Instance or a .rbxm / .rbxmx path. Returns its AnimationTrack."""
+		request = {"op": "animate", "ref": self._ref, "animation": animation._ref if isinstance(animation, Instance) else os.path.abspath(animation)}
+		for key, value in (("looped", looped), ("speed", speed), ("weight", weight), ("fade", fade)):
+			if value is not None:
+				request[key] = value
+		track = AnimationTrack(self._scene, self._scene._call(request))
+		self._scene._animated = True
+		self._scene._forget()
+		return track
 
 	def Destroy(self):
 		self._scene._enqueue({"op": "destroy", "ref": self._ref})

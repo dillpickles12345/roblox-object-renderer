@@ -8,7 +8,7 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CFrame, Color3, Enum, EnumItem, Instance, RObjectError, Scene, Vector3, findRObject, lookAt } from "./r-object-scene.mjs";
+import { CFrame, Color3, Enum, EnumItem, Instance, RObjectError, Scene, TweenInfo, Vector3, findRObject, lookAt } from "./r-object-scene.mjs";
 
 /** A reply line sent as it is (no id added). */
 class Raw {
@@ -212,6 +212,47 @@ test("images in memory, recordings and steps on the wire", async () => {
 	await game.close();
 });
 
+test("tweens and animations on the wire", async () => {
+	const fake = fakeRObject((request) => {
+		if (request.op === "tween") return { tween: "tween:1" };
+		if (request.op === "tween_cancel") return { state: "Cancelled" };
+		if (request.op === "animate") return { track: "track:2", length: 1, looped: true };
+		if (request.op === "animate_stop") return { state: "Stopped" };
+		if (request.op === "step") return { time: request.time ?? request.dt };
+		return {};
+	});
+	const game = await Scene.open({ transport: fake });
+	const part = Instance.new("Part", game.Workspace, { Position: Vector3.new(0, 1, 0) });
+	const tween = game.tween(part, TweenInfo.new(2, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut, 1, true, 0.5), { Position: Vector3.new(0, 5, 0), Transparency: 0.5 });
+	assert.deepEqual([fake.ops(), tween.PlaybackState], [["hello", "new"], "Begin"]);
+	await tween.play();
+	assert.deepEqual(fake.ops().slice(-2), ["batch", "tween"]);
+	const sent = JSON.parse(JSON.stringify(fake.sent.at(-1)));
+	assert.deepEqual(sent, { op: "tween", ref: part.$ref, props: { Position: { Vector3: [0, 5, 0] }, Transparency: 0.5 }, time: 2, style: "Sine", direction: "InOut", repeat: 1, reverses: true, delay: 0.5, id: sent.id });
+	assert.equal(tween.PlaybackState, "Playing");
+	// what the tween moves is read from r-object again
+	assert.throws(() => part.Position, /has not been read/);
+	assert.equal(await game.step(0.5), 0.5);
+	assert.equal((await tween.cancel()).PlaybackState, "Cancelled");
+	assert.equal(fake.sent.at(-1).tween, "tween:1");
+	// a time alone is a TweenInfo of that time, Quad Out
+	await game.tween(part, 0.25, { Transparency: 1 }).Play();
+	const { time, style, direction, repeat, reverses, delay } = fake.sent.at(-1);
+	assert.deepEqual({ time, style, direction, repeat, reverses, delay }, { time: 0.25, style: "Quad", direction: "Out", repeat: 0, reverses: false, delay: 0 });
+	// an animation: a KeyframeSequence instance or a file
+	const rig = Instance.new("Model", game.Workspace);
+	const sequence = Instance.new("KeyframeSequence", rig);
+	const track = await rig.animate(sequence, { looped: true, speed: 2 });
+	const animate = fake.sent.at(-1);
+	assert.deepEqual([animate.op, animate.ref, animate.animation, animate.looped, animate.speed, "weight" in animate], ["animate", rig.$ref, sequence.$ref, true, 2, false]);
+	assert.deepEqual([track.Length, track.Looped, track.IsPlaying], [1, true, true]);
+	assert.equal((await track.stop({ fade: 0 })).IsPlaying, false);
+	assert.deepEqual([fake.sent.at(-1).track, fake.sent.at(-1).fade], ["track:2", 0]);
+	await rig.animate("wave.rbxm");
+	assert.equal(fake.sent.at(-1).animation, path.resolve("wave.rbxm"));
+	await game.close();
+});
+
 test("CFrame helpers follow Roblox's conventions", () => {
 	const eye = Vector3.new(8, 6, 10);
 	const target = Vector3.new(0, 1, 0);
@@ -306,5 +347,38 @@ test("images in memory, a recording and time", { skip: !existsSync(rObject) && "
 	} finally {
 		await game.close();
 		rmSync(folder, { recursive: true, force: true });
+	}
+});
+
+test("a tween and an animation", { skip: !existsSync(rObject) && "no r-object binary (set R_OBJECT_BIN)" }, async () => {
+	const game = await Scene.open({ offline: true });
+	try {
+		const block = Instance.new("Part", game.Workspace, { Name: "Block", Position: Vector3.new(0, 1, 0) });
+		const tween = await game.tween(block, TweenInfo.new(1, Enum.EasingStyle.Linear), { Transparency: 1 }).play();
+		await game.step(0.5);
+		// played at 0, drawn a frame's step (1/60 s) in, as a Roblox client draws the frame it is played in
+		assert.ok(Math.abs((await block.get("Transparency")) - (0.5 + 1 / 60)) < 1e-4);
+		assert.equal((await tween.cancel()).PlaybackState, "Cancelled");
+		// a two-part rig and a two-keyframe sequence: the arm a quarter turn about Z at 1 s, half of it at 0.5 s
+		const rig = Instance.new("Model", game.Workspace, { Name: "Rig" });
+		const root = Instance.new("Part", rig, { Name: "Root", Anchored: true, Position: Vector3.new(0, 5, 0) });
+		const arm = Instance.new("Part", rig, { Name: "Arm", Size: Vector3.new(1, 3, 1) });
+		Instance.new("Motor6D", root, { Part0: root, Part1: arm, C0: CFrame.new(1, 0, 0), C1: CFrame.new(0, 1.5, 0) });
+		const controller = Instance.new("AnimationController", rig);
+		const wave = Instance.new("KeyframeSequence", rig, { Loop: false });
+		for (const [time, pose] of [[0, CFrame.new()], [1, CFrame.Angles(0, 0, Math.PI / 2)]]) {
+			const keyframe = Instance.new("Keyframe", wave, { Time: time });
+			Instance.new("Pose", Instance.new("Pose", keyframe, { Name: "Root" }), { Name: "Arm", CFrame: pose, EasingStyle: Enum.PoseEasingStyle.Linear });
+		}
+		const track = await controller.animate(wave);
+		assert.deepEqual([track.Length, track.Looped], [1, false]);
+		await game.step(0.5);
+		const expected = CFrame.new(0, 5, 0).mul(CFrame.new(1, 0, 0)).mul(CFrame.Angles(0, 0, Math.PI / 4)).mul(CFrame.new(0, 1.5, 0).Inverse());
+		const got = (await arm.get("CFrame")).GetComponents();
+		expected.GetComponents().forEach((want, index) => assert.ok(Math.abs(got[index] - want) < 1e-4, `${index}: ${got[index]} is not ${want}`));
+		await track.stop({ fade: 0 });
+		(await arm.get("Position")).toArray().forEach((value, index) => assert.ok(Math.abs(value - [1, 3.5, 0][index]) < 1e-4));
+	} finally {
+		await game.close();
 	}
 });

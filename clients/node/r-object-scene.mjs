@@ -390,6 +390,68 @@ if (Symbol.asyncDispose) Recording.prototype[Symbol.asyncDispose] = function () 
 	return this.stop();
 };
 
+/** An enum item's name for the wire: an EnumItem's Name, or a string as given. */
+function enumName(item) {
+	return item instanceof EnumItem ? (item.Name ?? item.Value) : item;
+}
+
+/** Roblox's TweenInfo: `TweenInfo.new(time, easingStyle, easingDirection, repeatCount, reverses, delayTime)`, with
+ * TweenInfo's defaults (1 s, Quad, Out). Styles and directions are Enum items or their names. */
+export class TweenInfo {
+	constructor(time = 1, easingStyle = Enum.EasingStyle.Quad, easingDirection = Enum.EasingDirection.Out, repeatCount = 0, reverses = false, delayTime = 0) {
+		Object.assign(this, { Time: time, EasingStyle: easingStyle, EasingDirection: easingDirection, RepeatCount: repeatCount, Reverses: reverses, DelayTime: delayTime });
+	}
+	static new(...args) {
+		return new TweenInfo(...args);
+	}
+	toJSON() {
+		return { time: this.Time, style: enumName(this.EasingStyle), direction: enumName(this.EasingDirection), repeat: this.RepeatCount, reverses: Boolean(this.Reverses), delay: this.DelayTime };
+	}
+}
+
+/** A tween (Scene.tween, as TweenService:Create): `await tween.play()` starts it at the scene's clock and r-object moves its
+ * properties as `step` moves the clock; `await tween.cancel()` stops it where it is. `PlaybackState`: "Begin",
+ * "Playing", "Completed" or "Cancelled" (as last told: play, cancel). */
+export class Tween {
+	constructor(scene, instance, info, props) {
+		Object.assign(this, { scene, Instance: instance, TweenInfo: info, props: { ...props }, PlaybackState: "Begin", id: null });
+	}
+	async play() {
+		const reply = await this.scene.call({ op: "tween", ref: this.Instance.$ref, props: this.props, ...this.TweenInfo.toJSON() });
+		this.id = reply.tween;
+		this.PlaybackState = "Playing";
+		this.scene.moving(this.Instance, Object.keys(this.props));
+		return this;
+	}
+	async cancel() {
+		if (this.id !== null) this.PlaybackState = (await this.scene.call({ op: "tween_cancel", tween: this.id })).state;
+		return this;
+	}
+	Play() {
+		return this.play();
+	}
+	Cancel() {
+		return this.cancel();
+	}
+}
+
+/** A KeyframeSequence playing on a rig (inst.animate): r-object poses the rig's joints as `step` moves the clock.
+ * `await track.stop({ fade })` fades it out (0.1 s, as AnimationTrack:Stop). `Length`, `Looped` as r-object read them. */
+export class AnimationTrack {
+	constructor(scene, reply) {
+		Object.assign(this, { scene, id: reply.track, Length: reply.length, Looped: reply.looped, IsPlaying: true });
+	}
+	async stop({ fade } = {}) {
+		const reply = await this.scene.call({ op: "animate_stop", track: this.id, ...(fade != null ? { fade } : {}) });
+		this.IsPlaying = reply.state !== "Stopped";
+		this.scene.forget();
+		return this;
+	}
+	Stop(fade) {
+		return this.stop({ fade });
+	}
+}
+
 function toPoint(point) {
 	return point instanceof Vector3 ? point.toArray() : point;
 }
@@ -474,6 +536,10 @@ export class Scene {
 		// the requests sent and not answered yet, oldest first (a Map keeps its order)
 		this.waiting = new Map();
 		this.instances = new Map();
+		// what tweens and animations move, whose copies go stale as the clock moves: property names by instance ref, and
+		// whether a rig is animated (every part's CFrame then)
+		this.tweened = new Map();
+		this.animated = false;
 		this.warnings = [];
 		this.closed = false;
 		transport.onLine((line) => this.#receive(line));
@@ -671,7 +737,33 @@ export class Scene {
 	 * then on (docs/scene.md "step"). Resolves to the new time. */
 	async step(dt) {
 		const request = typeof dt === "object" && dt !== null ? { op: "step", ...dt } : { op: "step", dt };
-		return (await this.call(request)).time;
+		const { time } = await this.call(request);
+		this.forget();
+		return time;
+	}
+
+	/** TweenService:Create(instance, info, props): a Tween to `await tween.play()` (`info`: a TweenInfo, or its time in
+	 * seconds). */
+	tween(instance, info, props) {
+		return new Tween(this, instance, info instanceof TweenInfo ? info : new TweenInfo(info), props);
+	}
+
+	/** Notes properties a tween moves: their copies are dropped now and at each step. */
+	moving(instance, names) {
+		const moved = this.tweened.get(instance.$ref) ?? new Set();
+		const placed = ["CFrame", "Position", "Orientation", "Rotation"];
+		for (const name of names) for (const each of placed.includes(name) ? placed : [name]) moved.add(each);
+		this.tweened.set(instance.$ref, moved);
+		this.forget();
+	}
+
+	/** Drops the copies of what tweens and animations move, so they are read from r-object again. */
+	forget() {
+		for (const [ref, names] of this.tweened) {
+			const instance = this.instances.get(ref);
+			if (instance) for (const name of names) delete instance.$props[name];
+		}
+		if (this.animated) for (const instance of this.instances.values()) for (const name of ["CFrame", "Position", "Orientation", "Rotation"]) delete instance.$props[name];
 	}
 
 	/** What is drawn at pixel (x, y) of the last frame: { Instance, Position, Distance, Path, ClassName }, or null. */
@@ -726,7 +818,7 @@ export class Scene {
 	}
 }
 
-const METHODS = new Set(["get", "Destroy", "Clone", "FindFirstChild", "FindFirstChildOfClass", "GetChildren", "GetDescendants", "SetAttribute"]);
+const METHODS = new Set(["get", "Destroy", "Clone", "FindFirstChild", "FindFirstChildOfClass", "GetChildren", "GetDescendants", "SetAttribute", "animate"]);
 
 function makeInstance(scene, ref, className) {
 	const state = { scene, ref, className, props: {} };
@@ -745,6 +837,16 @@ function makeInstance(scene, ref, className) {
 		},
 		SetAttribute(name, value) {
 			scene.enqueue({ op: "set", ref, attributes: { [name]: value ?? null } });
+		},
+		/** Plays a KeyframeSequence on this rig (a Model, or its Humanoid, AnimationController or Animator) from the
+		 * scene's clock, as Animator:LoadAnimation(..):Play(fade, weight, speed) does: `animation` is a KeyframeSequence
+		 * instance or a .rbxm / .rbxmx path. Resolves to its AnimationTrack. { looped, speed, weight, fade } */
+		async animate(animation, { looped, speed, weight, fade } = {}) {
+			const options = Object.fromEntries(Object.entries({ looped, speed, weight, fade }).filter(([, value]) => value != null));
+			const reply = await scene.call({ op: "animate", ref, animation: animation?.$ref ?? path.resolve(animation), ...options });
+			scene.animated = true;
+			scene.forget();
+			return new AnimationTrack(scene, reply);
 		},
 		Destroy() {
 			scene.enqueue({ op: "destroy", ref });

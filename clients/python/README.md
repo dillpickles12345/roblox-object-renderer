@@ -39,7 +39,14 @@ with Scene.open(offline=True) as game:
   finishes it when the block ends; `clip.result` holds `frames` and `duration`. `game.record(...)` and `clip.stop()`
   do the same without `with`.
 - Time: `game.step(1 / 30)` moves the scene's clock on (`game.step(time=2)` sets it): particles, beam textures and
-  stars are drawn at that moment from then on. Parts move only when you set them.
+  stars are drawn at that moment from then on, and tweens and animations move to it. Parts move only when you set
+  them, tween them or animate them.
+- Tweens, as TweenService: `tween = game.tween(part, TweenInfo.new(1, Enum.EasingStyle.Bounce), {"Position":
+  Vector3.new(0, 6, 0)})`, then `tween.Play()` starts it at the scene's clock and `tween.Cancel()` stops it where it is
+  (`TweenInfo.new(time, easingStyle, easingDirection, repeatCount, reverses, delayTime)`; a number alone is a time).
+- Animations: `track = humanoid.animate(sequence)` plays a KeyframeSequence (an instance in the scene, or a .rbxm path)
+  on a rig (a Model, or its Humanoid or AnimationController), with `looped`, `speed`, `weight` and `fade`;
+  `track.Stop(fade=0.1)`. What a tween or an animation moves is read from r-object again after each step.
 - Writes are queued and sent as one batch before the next call that needs an answer. `game.flush()` sends them now.
 - Errors raise `RObjectError` with `code`, `message`, `hint` (nearest valid name), `ref`, `property` and `index`. A write holding
   `nan` or an infinity raises `bad_value` at once (JSON has no form for them), and a reply that names no waiting request
@@ -50,5 +57,6 @@ Run:
 ```
 python -I clients/python/example.py OUT_DIR   # a small scene, drawn twice, picked and saved
 python -I clients/python/examples/orbit_video.py OUT_DIR   # a camera circling a small scene, as an MP4
+python -I clients/python/examples/tween_video.py OUT_DIR   # a tweened bouncing ball and a waving arm, as an MP4
 python -I clients/python/test_r_object_scene.py    # the tests (a real scene too when an r-object binary is found)
 ```
