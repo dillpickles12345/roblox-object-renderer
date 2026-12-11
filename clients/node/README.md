@@ -36,6 +36,15 @@ await game.close();
 - `game.camera.lookAt(eye, target)` aims the CurrentCamera as `CFrame.lookAt` does, placed by r-object; `lookAt(eye, target)`
   is that value for any CFrame property. `render({ camera: { eye, target } })` draws from a look-at without touching the
   scene.
+- Images in memory: `(await game.render({ width: 640, height: 360, bytes: true })).bytes` is the PNG as a Buffer (no
+  file is written); `format: "rgba"` gives the raw pixels (width * height * 4 bytes, rows top first). At most 64 MiB a
+  frame.
+- Video: `const clip = await game.record("spin.mp4", { fps: 30, width: 640, height: 360 })` records every frame the
+  stream draws (each `game.render()`, and `await clip.frame()`, which writes no image) into an MP4, WebM or GIF through
+  ffmpeg; `await clip.stop()` finishes it and gives `{ file, frames, duration, .. }`. `await using clip = ..` stops it
+  at the end of the block where Node has `Symbol.asyncDispose`.
+- Time: `await game.step(1 / 30)` moves the scene's clock on (`game.step({ time: 2 })` sets it): particles, beam
+  textures and stars are drawn at that moment from then on. Parts move only when you set them.
 - Errors reject with `RObjectError` (`code`, `hint`, `ref`, `property`, `index`). A write holding `NaN` or an infinity throws
   `bad_value` at once (JSON has no form for them), and a reply that names no waiting request fails the oldest one.
 

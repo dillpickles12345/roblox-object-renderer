@@ -24,7 +24,7 @@ from collections import OrderedDict, deque
 
 PROTOCOL = 1
 
-__all__ = ["Scene", "Instance", "Vector3", "Vector2", "Color3", "CFrame", "UDim2", "Enum", "EnumItem", "EnumValue", "BrickColor", "RObjectError", "Hit", "StdioTransport", "find_r_object", "look_at"]
+__all__ = ["Scene", "Instance", "Vector3", "Vector2", "Color3", "CFrame", "UDim2", "Enum", "EnumItem", "EnumValue", "BrickColor", "RObjectError", "Hit", "Recording", "StdioTransport", "find_r_object", "look_at"]
 
 
 class RObjectError(Exception):
@@ -547,6 +547,63 @@ class StdioTransport:
 # ---------------------------------------------------------------------------------------------------- scene
 
 
+def _camera(camera):
+	"""A render's camera on the wire: a Camera Instance by its ref, a CameraSpec dict with Vector3s as [x, y, z] (a lookAt
+	or cFrame needs no "mode", docs/scene.md "render"), or "stream"."""
+	if isinstance(camera, Instance):
+		return {"instance": camera._ref}
+	if isinstance(camera, dict):
+		return {key: list(value) if isinstance(value, Vector3) else value for key, value in camera.items()}
+	return camera
+
+
+class Recording:
+	"""A stream's recording (Scene.record): `frame()` draws a frame into it, `stop()` finishes the video. As a context
+	manager it stops when the block ends (after an error too, keeping what was recorded)."""
+
+	def __init__(self, scene, stream, started):
+		self._scene = scene
+		self._stream = stream
+		#: record_start's reply: file, fps, width, height, encoder
+		self.started = started
+		self.file = started.get("file")
+		#: record_stop's reply once stopped: file, frames, duration, fps, width, height, encoder
+		self.result = None
+
+	def frame(self, camera=None, exact=False):
+		"""Draws one frame into the video (no image written). Returns r-object's reply, whose `recording` counts the frames so far."""
+		request = {"op": "record_frame"}
+		if self._stream:
+			request["stream"] = self._stream
+		if camera is not None:
+			request["camera"] = _camera(camera)
+		if exact:
+			request["exact"] = True
+		return self._scene._call(request)
+
+	def stop(self):
+		"""Finishes the video and returns record_stop's reply (file, frames, duration, ...). Stopping again returns it again."""
+		if self.result is None:
+			request = {"op": "record_stop"}
+			if self._stream:
+				request["stream"] = self._stream
+			self.result = self._scene._call(request)
+		return self.result
+
+	def __enter__(self):
+		return self
+
+	def __exit__(self, kind, error, trace):
+		if kind is None:
+			self.stop()
+			return
+		# the block's error is the one to see: a recording that cannot finish (no frames) goes quietly
+		try:
+			self.stop()
+		except RObjectError:
+			pass
+
+
 class Hit:
 	"""What `pick` found at a pixel: the Instance, the world point on its surface, its distance from the camera."""
 
@@ -778,9 +835,12 @@ class Scene:
 		instance.Parent = parent or self.Workspace
 		return instance
 
-	def render(self, out=None, width=800, height=600, ids=False, camera=None, exact=False, stream=None, msaa=None, base64_png=False, **view):
+	def render(self, out=None, width=800, height=600, ids=False, camera=None, exact=False, stream=None, msaa=None, base64_png=False, as_bytes=False, format="png", **view):
 		"""Draws the scene. `out` is a PNG path (default: r-object's state dir); `camera` a CameraSpec dict or a Camera
-		Instance (default: Workspace.CurrentCamera). Returns r-object's reply (file, stats, warnings, ...)."""
+		Instance (default: Workspace.CurrentCamera). Returns r-object's reply (file, stats, warnings, ...).
+
+		`as_bytes=True`: no file; the image comes back in the reply's `bytes`, the PNG (also under `png`) or, with
+		`format="rgba"`, the raw pixels (width * height * 4 bytes, rows top first). At most 64 MiB (docs/scene.md)."""
 		view = dict(view, width=width, height=height)
 		if ids:
 			view["ids"] = True
@@ -789,19 +849,49 @@ class Scene:
 		request = {"op": "render", "view": view, "exact": exact}
 		if stream:
 			request["stream"] = stream
-		if isinstance(camera, Instance):
-			request["camera"] = {"instance": camera._ref}
-		elif camera is not None:
-			# a lookAt or cFrame needs no "mode" (docs/scene.md "render"); Vector3s go as [x, y, z]
-			request["camera"] = {key: list(value) if isinstance(value, Vector3) else value for key, value in camera.items()} if isinstance(camera, dict) else camera
-		if base64_png:
+		if camera is not None:
+			request["camera"] = _camera(camera)
+		inline = as_bytes or base64_png
+		if inline:
 			request["out"] = {"base64": True}
+			if format != "png":
+				request["out"]["format"] = format
 		elif out:
 			request["out"] = {"file": os.path.abspath(out)}
 		reply = self._call(request)
-		if base64_png:
-			reply["png"] = base64.b64decode(reply.pop("data"))
+		if inline:
+			reply["bytes"] = base64.b64decode(reply.pop("data"))
+			if reply.get("format", "png") == "png":
+				reply["png"] = reply["bytes"]
 		return reply
+
+	def record(self, path, fps=30, width=800, height=600, camera=None, stream=None, **view):
+		"""Starts recording the stream's frames into a video (`path`: .mp4, .webm or .gif, through ffmpeg) and returns the
+		Recording. Every render of the stream goes in, and `recording.frame()` draws one for it alone. As a context
+		manager it stops at the end of the block:
+
+			with game.record("spin.mp4", fps=30, width=640, height=360) as clip:
+				for i in range(60):
+					game.camera.lookAt(...)
+					clip.frame()
+			print(clip.result["frames"], clip.result["duration"])
+		"""
+		request = {"op": "record_start", "out": os.path.abspath(path), "fps": fps, "view": dict(view, width=width, height=height)}
+		if stream:
+			request["stream"] = stream
+		if camera is not None:
+			request["camera"] = _camera(camera)
+		return Recording(self, stream, self._call(request))
+
+	def step(self, dt=None, time=None):
+		"""Moves the scene's clock by `dt` seconds (or to `time`): its emitters, beams and stars are drawn at that moment
+		from then on (docs/scene.md "step"). Returns the new time."""
+		request = {"op": "step"}
+		if time is not None:
+			request["time"] = time
+		else:
+			request["dt"] = dt
+		return self._call(request)["time"]
 
 	def pick(self, x, y, stream=None):
 		"""What is drawn at pixel (x, y) of the last frame: a Hit, or None for the sky."""

@@ -32,6 +32,14 @@ with Scene.open(offline=True) as game:
 - `game.camera.lookAt(eye, target)` aims the CurrentCamera as `CFrame.lookAt` does, placed by r-object; `look_at(eye, target)`
   is that value for any CFrame property. `render(camera={"eye": .., "target": ..})` draws from a look-at without touching
   the scene.
+- Images in memory: `game.render(None, 640, 360, as_bytes=True)["bytes"]` is the PNG (no file is written);
+  `format="rgba"` gives the raw pixels (width * height * 4 bytes, rows top first). At most 64 MiB a frame.
+- Video: `with game.record("spin.mp4", fps=30, width=640, height=360) as clip:` records every frame the stream draws
+  (each `game.render(...)`, and `clip.frame()`, which writes no image) into an MP4, WebM or GIF through ffmpeg, and
+  finishes it when the block ends; `clip.result` holds `frames` and `duration`. `game.record(...)` and `clip.stop()`
+  do the same without `with`.
+- Time: `game.step(1 / 30)` moves the scene's clock on (`game.step(time=2)` sets it): particles, beam textures and
+  stars are drawn at that moment from then on. Parts move only when you set them.
 - Writes are queued and sent as one batch before the next call that needs an answer. `game.flush()` sends them now.
 - Errors raise `RObjectError` with `code`, `message`, `hint` (nearest valid name), `ref`, `property` and `index`. A write holding
   `nan` or an infinity raises `bad_value` at once (JSON has no form for them), and a reply that names no waiting request
@@ -41,5 +49,6 @@ Run:
 
 ```
 python -I clients/python/example.py OUT_DIR   # a small scene, drawn twice, picked and saved
+python -I clients/python/examples/orbit_video.py OUT_DIR   # a camera circling a small scene, as an MP4
 python -I clients/python/test_r_object_scene.py    # the tests (a real scene too when an r-object binary is found)
 ```

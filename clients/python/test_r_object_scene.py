@@ -3,10 +3,13 @@
 	python -I clients/python/test_r_object_scene.py
 """
 
+import base64
 import json
 import math
 import os
 import queue
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -213,6 +216,41 @@ class WireTests(unittest.TestCase):
 		game.close()
 
 
+	def test_images_in_memory_recordings_and_steps_on_the_wire(self):
+		def answer(request):
+			if request["op"] == "render":
+				return {"data": base64.b64encode(b"image bytes").decode(), "format": request["out"].get("format", "png"), "width": 4, "height": 2}
+			if request["op"] == "record_start":
+				return {"file": request["out"], "fps": request["fps"], "width": 64, "height": 48, "encoder": "libx264"}
+			if request["op"] == "record_frame":
+				return {"recording": {"file": "clip.mp4", "frames": 1}}
+			if request["op"] == "record_stop":
+				return {"file": "clip.mp4", "frames": 1, "duration": 0.1}
+			if request["op"] == "step":
+				return {"time": request.get("time", request.get("dt"))}
+			return {}
+
+		game, fake = opened(answer)
+		png = game.render(None, 4, 2, as_bytes=True)
+		self.assertEqual((fake.sent[-1]["out"], png["bytes"], png["png"]), ({"base64": True}, b"image bytes", b"image bytes"))
+		self.assertNotIn("data", png)
+		rgba = game.render(None, 4, 2, as_bytes=True, format="rgba")
+		self.assertEqual((fake.sent[-1]["out"], rgba["bytes"]), ({"base64": True, "format": "rgba"}, b"image bytes"))
+		self.assertNotIn("png", rgba)
+		with game.record("clip.mp4", fps=10, width=64, height=48, camera={"eye": Vector3.new(1, 2, 3), "target": [0, 0, 0]}) as clip:
+			self.assertEqual(clip.frame()["recording"]["frames"], 1)
+		self.assertEqual(fake.ops()[-3:], ["record_start", "record_frame", "record_stop"])
+		start = fake.sent[-3]
+		self.assertEqual((start["out"], start["fps"], start["view"], start["camera"]), (os.path.abspath("clip.mp4"), 10, {"width": 64, "height": 48}, {"eye": [1.0, 2.0, 3.0], "target": [0, 0, 0]}))
+		self.assertEqual((clip.result["frames"], clip.stop()["duration"]), (1, 0.1))
+		self.assertEqual(fake.ops()[-1], "record_stop", "stopping again sends nothing")
+		self.assertEqual(game.step(0.5), 0.5)
+		self.assertEqual(fake.sent[-1], {"op": "step", "dt": 0.5, "id": fake.sent[-1]["id"]})
+		self.assertEqual(game.step(time=2), 2)
+		self.assertEqual(fake.sent[-1]["time"], 2)
+		game.close()
+
+
 class ValueTests(unittest.TestCase):
 	def close(self, a, b):
 		for x, y in zip(a, b):
@@ -276,6 +314,31 @@ class RObjectTests(unittest.TestCase):
 			look = game.render(None, 96, 72, camera={"eye": [0, 4, 12], "target": [0, 2.5, 0]})["camera"]
 			self.assertEqual(camera["components"], look["components"])
 			self.assertIs(game.pick(48, 36).Instance, ball)
+
+	def test_images_in_memory_a_recording_and_time(self):
+		with tempfile.TemporaryDirectory() as folder, Scene.open(offline=True) as game:
+			Instance.new("Part", game.Workspace, Name="Floor", Size=Vector3.new(20, 1, 20), Color=Color3.fromRGB(90, 90, 90))
+			ball = Instance.new("Part", game.Workspace, Name="Ball", Shape=Enum.PartType.Ball, Size=Vector3.new(4, 4, 4), Position=Vector3.new(0, 2.5, 0))
+			game.camera.lookAt(Vector3.new(0, 4, 12), Vector3.new(0, 2.5, 0))
+			# the image in the reply is the file's, byte for byte
+			written = game.render(os.path.join(folder, "a.png"), 64, 48, exact=True)
+			with open(written["file"], "rb") as file:
+				self.assertEqual(game.render(None, 64, 48, exact=True, as_bytes=True)["png"], file.read())
+			self.assertEqual(len(game.render(None, 64, 48, as_bytes=True, format="rgba")["bytes"]), 64 * 48 * 4)
+			self.assertEqual(game.step(0.5), 0.5)
+			self.assertEqual(game.render(None, 32, 24, as_bytes=True)["time"], 0.5)
+			ffmpeg, ffprobe = shutil.which("ffmpeg"), shutil.which("ffprobe")
+			if not (ffmpeg and ffprobe):
+				return
+			video = os.path.join(folder, "moving.mp4")
+			with game.record(video, fps=10, width=64, height=48) as clip:
+				for frame in range(10):
+					ball.Position = Vector3.new(-5 + frame, 2.5, 0)
+					clip.frame()
+			self.assertEqual((clip.result["frames"], clip.result["duration"]), (10, 1.0))
+			probed = subprocess.run([ffprobe, "-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames,width,height", "-of", "json", video], capture_output=True, text=True, check=True)
+			stream = json.loads(probed.stdout)["streams"][0]
+			self.assertEqual((int(stream["nb_read_frames"]), stream["width"], stream["height"]), (10, 64, 48))
 
 
 if __name__ == "__main__":

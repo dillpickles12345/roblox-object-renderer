@@ -357,6 +357,39 @@ export function lookAt(eye, target) {
 	return { lookAt: { eye: toPoint(eye), target: toPoint(target) } };
 }
 
+/** A render's camera on the wire: a Camera instance by its ref, a CameraSpec with Vector3s as [x, y, z] (a lookAt or
+ * cFrame needs no "mode", docs/scene.md "render"), or "stream". */
+function toCamera(camera) {
+	if (camera?.$ref) return { instance: camera.$ref };
+	if (typeof camera === "object") return Object.fromEntries(Object.entries(camera).map(([key, value]) => [key, toPoint(value)]));
+	return camera;
+}
+
+/** A stream's recording (Scene.record): `frame()` draws a frame into it, `stop()` finishes the video. */
+export class Recording {
+	constructor(scene, stream, started) {
+		this.scene = scene;
+		this.stream = stream;
+		/** record_start's reply: file, fps, width, height, encoder */
+		this.started = started;
+		this.file = started.file;
+		/** record_stop's reply once stopped: file, frames, duration, fps, width, height, encoder */
+		this.result = null;
+	}
+	/** Draws one frame into the video (no image written); the reply's `recording` counts the frames so far. */
+	frame({ camera, exact = false } = {}) {
+		return this.scene.call({ op: "record_frame", ...(this.stream ? { stream: this.stream } : {}), ...(camera ? { camera: toCamera(camera) } : {}), ...(exact ? { exact: true } : {}) });
+	}
+	/** Finishes the video: { file, frames, duration, fps, width, height, encoder }. Stopping again gives the same. */
+	async stop() {
+		this.result ??= await this.scene.call({ op: "record_stop", ...(this.stream ? { stream: this.stream } : {}) });
+		return this.result;
+	}
+}
+if (Symbol.asyncDispose) Recording.prototype[Symbol.asyncDispose] = function () {
+	return this.stop();
+};
+
 function toPoint(point) {
 	return point instanceof Vector3 ? point.toArray() : point;
 }
@@ -604,18 +637,41 @@ export class Scene {
 		return instance;
 	}
 
-	/** Draws the scene: { out, width, height, ids, camera (a CameraSpec or a Camera instance), exact, stream, base64 }. */
-	async render({ out, width = 800, height = 600, ids = false, camera, exact = false, stream, msaa, base64 = false, ...view } = {}) {
+	/** Draws the scene: { out, width, height, ids, camera (a CameraSpec or a Camera instance), exact, stream, bytes, format }.
+	 * `bytes: true`: no file; the image comes back in the reply's `bytes` (a Buffer), the PNG (also `png`) or, with
+	 * `format: "rgba"`, the raw pixels (width * height * 4, rows top first). At most 64 MiB (docs/scene.md). */
+	async render({ out, width = 800, height = 600, ids = false, camera, exact = false, stream, msaa, base64 = false, bytes = false, format = "png", ...view } = {}) {
 		const request = { op: "render", view: { ...view, width, height, ...(ids ? { ids: true } : {}), ...(msaa ? { msaa } : {}) }, exact };
 		if (stream) request.stream = stream;
-		if (camera?.$ref) request.camera = { instance: camera.$ref };
-		// a lookAt or cFrame needs no "mode" (docs/scene.md "render"); Vector3s go as [x, y, z]
-		else if (camera) request.camera = Object.fromEntries(Object.entries(camera).map(([key, value]) => [key, toPoint(value)]));
-		if (base64) request.out = { base64: true };
+		if (camera) request.camera = toCamera(camera);
+		const inline = bytes || base64;
+		if (inline) request.out = { base64: true, ...(format !== "png" ? { format } : {}) };
 		else if (out) request.out = { file: path.resolve(out) };
 		const reply = await this.call(request);
-		if (base64) reply.png = Buffer.from(reply.data, "base64");
+		if (inline) {
+			reply.bytes = Buffer.from(reply.data, "base64");
+			delete reply.data;
+			if ((reply.format ?? "png") === "png") reply.png = reply.bytes;
+		}
 		return reply;
+	}
+
+	/** Starts recording the stream's frames into a video (`file`: .mp4, .webm or .gif, through ffmpeg): every render of the
+	 * stream goes in, and `clip.frame()` draws one for it alone; `await clip.stop()` finishes it ({ file, frames,
+	 * duration, .. }). With `await using clip = await game.record(..)` it stops at the end of the block.
+	 * { fps = 30, width, height, camera, stream, ...view } */
+	async record(file, { fps = 30, width = 800, height = 600, camera, stream, ...view } = {}) {
+		const request = { op: "record_start", out: path.resolve(file), fps, view: { ...view, width, height } };
+		if (stream) request.stream = stream;
+		if (camera) request.camera = toCamera(camera);
+		return new Recording(this, stream, await this.call(request));
+	}
+
+	/** Moves the scene's clock by `dt` seconds, or to `{ time }`: its emitters, beams and stars are drawn at that moment from
+	 * then on (docs/scene.md "step"). Resolves to the new time. */
+	async step(dt) {
+		const request = typeof dt === "object" && dt !== null ? { op: "step", ...dt } : { op: "step", dt };
+		return (await this.call(request)).time;
 	}
 
 	/** What is drawn at pixel (x, y) of the last frame: { Instance, Position, Distance, Path, ClassName }, or null. */

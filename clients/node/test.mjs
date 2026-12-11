@@ -4,7 +4,8 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { CFrame, Color3, Enum, EnumItem, Instance, RObjectError, Scene, Vector3, findRObject, lookAt } from "./r-object-scene.mjs";
@@ -181,6 +182,36 @@ test("enums come with their names; describe brief, get all, look-at and found it
 	await game.close();
 });
 
+test("images in memory, recordings and steps on the wire", async () => {
+	const fake = fakeRObject((request) => {
+		if (request.op === "render") return { data: Buffer.from("image bytes").toString("base64"), format: request.out.format ?? "png", width: 4, height: 2 };
+		if (request.op === "record_start") return { file: request.out, fps: request.fps, width: 64, height: 48, encoder: "libx264" };
+		if (request.op === "record_frame") return { recording: { file: "clip.mp4", frames: 1 } };
+		if (request.op === "record_stop") return { file: "clip.mp4", frames: 1, duration: 0.1 };
+		if (request.op === "step") return { time: request.time ?? request.dt };
+		return {};
+	});
+	const game = await Scene.open({ transport: fake });
+	const png = await game.render({ width: 4, height: 2, bytes: true });
+	assert.deepEqual(fake.sent.at(-1).out, { base64: true });
+	assert.equal(png.bytes.toString(), "image bytes");
+	assert.equal(png.png, png.bytes);
+	assert.ok(!("data" in png));
+	const rgba = await game.render({ width: 4, height: 2, bytes: true, format: "rgba" });
+	assert.deepEqual(fake.sent.at(-1).out, { base64: true, format: "rgba" });
+	assert.ok(!("png" in rgba));
+	const clip = await game.record("clip.mp4", { fps: 10, width: 64, height: 48, camera: { eye: Vector3.new(1, 2, 3), target: [0, 0, 0] } });
+	assert.deepEqual(fake.sent.at(-1), { op: "record_start", out: path.resolve("clip.mp4"), fps: 10, view: { width: 64, height: 48 }, camera: { eye: [1, 2, 3], target: [0, 0, 0] }, id: fake.sent.at(-1).id });
+	assert.equal((await clip.frame()).recording.frames, 1);
+	assert.equal((await clip.stop()).duration, 0.1);
+	await clip.stop();
+	assert.deepEqual(fake.ops().slice(-3), ["record_start", "record_frame", "record_stop"]);
+	assert.equal(await game.step(0.5), 0.5);
+	assert.deepEqual(fake.sent.at(-1), { op: "step", dt: 0.5, id: fake.sent.at(-1).id });
+	assert.equal(await game.step({ time: 2 }), 2);
+	await game.close();
+});
+
 test("CFrame helpers follow Roblox's conventions", () => {
 	const eye = Vector3.new(8, 6, 10);
 	const target = Vector3.new(0, 1, 0);
@@ -229,6 +260,49 @@ test("a scene draws and picks", { skip: !existsSync(rObject) && "no r-object bin
 		const look = await game.render({ width: 96, height: 72, camera: { eye: [0, 4, 12], target: [0, 2.5, 0] } });
 		assert.deepEqual(current.camera.components, look.camera.components);
 		assert.equal((await game.pick(48, 36)).Instance, ball);
+	} finally {
+		await game.close();
+		rmSync(folder, { recursive: true, force: true });
+	}
+});
+
+/** A program on the PATH, or null. */
+function onPath(name) {
+	try {
+		execFileSync(name, ["-version"], { stdio: "ignore" });
+		return name;
+	} catch {
+		return null;
+	}
+}
+
+test("images in memory, a recording and time", { skip: !existsSync(rObject) && "no r-object binary (set R_OBJECT_BIN)" }, async () => {
+	const folder = mkdtempSync(path.join(os.tmpdir(), "r-object-scene-node-"));
+	const game = await Scene.open({ offline: true });
+	try {
+		Instance.new("Part", game.Workspace, { Name: "Floor", Size: Vector3.new(20, 1, 20), Color: Color3.fromRGB(90, 90, 90) });
+		const ball = Instance.new("Part", game.Workspace, { Name: "Ball", Shape: Enum.PartType.Ball, Size: Vector3.new(4, 4, 4), Position: Vector3.new(0, 2.5, 0) });
+		game.camera.lookAt(Vector3.new(0, 4, 12), Vector3.new(0, 2.5, 0));
+		// the image in the reply is the file's, byte for byte
+		const written = await game.render({ out: path.join(folder, "a.png"), width: 64, height: 48, exact: true });
+		const inline = await game.render({ width: 64, height: 48, exact: true, bytes: true });
+		assert.ok(inline.png.equals(readFileSync(written.file)));
+		assert.equal((await game.render({ width: 64, height: 48, bytes: true, format: "rgba" })).bytes.length, 64 * 48 * 4);
+		assert.equal(await game.step(0.5), 0.5);
+		assert.equal((await game.render({ width: 32, height: 24, bytes: true })).time, 0.5);
+		const ffprobe = onPath("ffmpeg") && onPath("ffprobe");
+		if (!ffprobe) return;
+		const video = path.join(folder, "moving.mp4");
+		const clip = await game.record(video, { fps: 10, width: 64, height: 48 });
+		for (let frame = 0; frame < 10; frame++) {
+			ball.Position = Vector3.new(-5 + frame, 2.5, 0);
+			await clip.frame();
+		}
+		const stopped = await clip.stop();
+		assert.deepEqual([stopped.frames, stopped.duration], [10, 1]);
+		const probed = JSON.parse(execFileSync(ffprobe, ["-v", "error", "-count_frames", "-select_streams", "v:0", "-show_entries", "stream=nb_read_frames,width,height", "-of", "json", video], { encoding: "utf8" }));
+		const stream = probed.streams[0];
+		assert.deepEqual([Number(stream.nb_read_frames), stream.width, stream.height], [10, 64, 48]);
 	} finally {
 		await game.close();
 		rmSync(folder, { recursive: true, force: true });
