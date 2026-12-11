@@ -278,16 +278,22 @@ export class UDim2 {
 	}
 }
 
-/** An enum item by name (`Enum.Material.Neon`); r-object looks its number up in its reflection database. */
+/** An enum item by name (`Enum.Material.Neon`); r-object looks its number up in its reflection database. An enum property
+ * read from r-object (`{"Enum": 0, "name": "Ball"}`) is one too, with its `Name` and `Value` (no EnumType): `valueOf()` is
+ * the number, so `shape == 0` holds. */
 export class EnumItem {
 	constructor(enumType, name, value) {
 		Object.assign(this, { EnumType: enumType, Name: name, Value: value });
 	}
 	toJSON() {
-		return this.Name ? `Enum.${this.EnumType}.${this.Name}` : { Enum: this.Value };
+		if (this.Name) return this.EnumType ? `Enum.${this.EnumType}.${this.Name}` : this.Name;
+		return { Enum: this.Value };
 	}
 	toString() {
-		return `Enum.${this.EnumType}.${this.Name}`;
+		return this.EnumType ? `Enum.${this.EnumType}.${this.Name}` : String(this.Name ?? this.Value);
+	}
+	valueOf() {
+		return this.Value;
 	}
 }
 
@@ -310,6 +316,7 @@ export class BrickColor {
 export function decode(value, scene) {
 	if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
 	const keys = Object.keys(value);
+	if (keys.length === 2 && "Enum" in value && "name" in value) return new EnumItem(undefined, value.name, value.Enum);
 	if (keys.length !== 1) return value;
 	const tag = keys[0];
 	const inner = value[tag];
@@ -343,6 +350,15 @@ export function decode(value, scene) {
 		default:
 			return value;
 	}
+}
+
+/** A CFrame value r-object makes as CFrame.lookAt(eye, target) does, for any CFrame property (Vector3s or [x, y, z]). */
+export function lookAt(eye, target) {
+	return { lookAt: { eye: toPoint(eye), target: toPoint(target) } };
+}
+
+function toPoint(point) {
+	return point instanceof Vector3 ? point.toArray() : point;
 }
 
 /** A request as its JSON line. NaN and infinities have no JSON form (JSON.stringify would write null, which r-object reads as
@@ -567,8 +583,12 @@ export class Scene {
 	get camera() {
 		const scene = this;
 		return {
+			/** Aims the CurrentCamera from `eye` at `target`: r-object places it as CFrame.lookAt does, as its render's lookAt
+			 * camera is placed. */
 			lookAt(eye, target) {
-				scene.Workspace.CurrentCamera.CFrame = CFrame.lookAt(eye, target);
+				const camera = scene.Workspace.CurrentCamera;
+				scene.enqueue({ op: "set", ref: camera.$ref, props: { CFrame: lookAt(eye, target) } });
+				for (const name of ["CFrame", "Position", "Orientation"]) delete camera.$props[name];
 			},
 			get fov() {
 				return scene.Workspace.CurrentCamera.FieldOfView;
@@ -589,7 +609,8 @@ export class Scene {
 		const request = { op: "render", view: { ...view, width, height, ...(ids ? { ids: true } : {}), ...(msaa ? { msaa } : {}) }, exact };
 		if (stream) request.stream = stream;
 		if (camera?.$ref) request.camera = { instance: camera.$ref };
-		else if (camera) request.camera = camera;
+		// a lookAt or cFrame needs no "mode" (docs/scene.md "render"); Vector3s go as [x, y, z]
+		else if (camera) request.camera = Object.fromEntries(Object.entries(camera).map(([key, value]) => [key, toPoint(value)]));
 		if (base64) request.out = { base64: true };
 		else if (out) request.out = { file: path.resolve(out) };
 		const reply = await this.call(request);
@@ -615,16 +636,24 @@ export class Scene {
 	/** Puts a model or place file in under `parent` (default the Workspace), or with mode "replace" in place of the scene. */
 	async load(file, { parent, mode = "add" } = {}) {
 		if (mode === "replace") this.instances.clear();
-		const { refs } = await this.call({ op: "load", path: path.resolve(file), mode, ...(parent ? { parent: parent.$ref } : {}) });
-		return refs.map((ref) => this.instance(ref));
+		return this.items(await this.call({ op: "load", path: path.resolve(file), mode, ...(parent ? { parent: parent.$ref } : {}) }));
 	}
 
 	async find(dotted) {
-		const { refs } = await this.call({ op: "find", path: dotted });
-		return refs.length ? this.instance(refs[0]) : null;
+		const found = this.items(await this.call({ op: "find", path: dotted }));
+		return found[0] ?? null;
 	}
-	describe(className) {
-		return this.call({ op: "describe", class: className });
+	/** The instances a load or find reply names, each told its Name and ClassName (`items`). */
+	items({ refs, items }) {
+		return (items ?? refs.map((ref) => ({ ref }))).map(({ ref, name, class: className }) => {
+			const instance = this.instance(ref, className);
+			if (name != null && !("Name" in instance.$props)) instance.$props.Name = name;
+			return instance;
+		});
+	}
+	/** The properties of a class (types, defaults, enum items); `brief`: only those drawn or commonly scripted. */
+	describe(className, { brief = false } = {}) {
+		return this.call({ op: "describe", class: className, ...(brief ? { brief: true } : {}) });
 	}
 	stats() {
 		return this.call({ op: "stats" });
@@ -646,8 +675,13 @@ const METHODS = new Set(["get", "Destroy", "Clone", "FindFirstChild", "FindFirst
 function makeInstance(scene, ref, className) {
 	const state = { scene, ref, className, props: {} };
 	const methods = {
-		/** A property read from r-object (the queued writes sent first). */
+		/** A property read from r-object (the queued writes sent first). `get()`: an object of every stored property;
+		 * `get({ all: true })`: of every property the class has, defaults filled in. */
 		async get(name) {
+			if (name === undefined || (typeof name === "object" && name !== null)) {
+				const reply = await scene.call({ op: "get", ref, ...(name?.all ? { all: true } : {}) });
+				return Object.fromEntries(Object.entries(reply.props).map(([key, value]) => [key, decode(value, scene)]));
+			}
 			const reply = await scene.call({ op: "get", ref, props: [name] });
 			const value = decode(reply.props[name], scene);
 			state.props[name] = value;

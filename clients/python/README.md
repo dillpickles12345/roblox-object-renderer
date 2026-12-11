@@ -24,6 +24,14 @@ with Scene.open(offline=True) as game:
   `FindFirstChild()`, `GetChildren()`, `GetDescendants()` and `SetAttribute()`, use Roblox's names.
 - `Vector3`, `Vector2`, `Color3`, `CFrame` (`new`, `lookAt`, `Angles`, `fromOrientation`, `*`, `Inverse`), `UDim2`,
   `Enum.X.Y` and `BrickColor.new(name)`.
+- Reads for programs and AIs:
+  - `inst.get(all=True)`: a dict of every property the class has, defaults filled in (`inst.get()`: what is stored).
+  - An enum property reads as an `EnumValue`: an int with the item's `Name`, equal to `Enum.PartType.Ball` too.
+  - `game.describe("Part", brief=True)`: only what is drawn or commonly scripted, enums with their `items`.
+  - `game.find()` and `game.load()` return instances that know their Name and ClassName.
+- `game.camera.lookAt(eye, target)` aims the CurrentCamera as `CFrame.lookAt` does, placed by r-object; `look_at(eye, target)`
+  is that value for any CFrame property. `render(camera={"eye": .., "target": ..})` draws from a look-at without touching
+  the scene.
 - Writes are queued and sent as one batch before the next call that needs an answer. `game.flush()` sends them now.
 - Errors raise `RObjectError` with `code`, `message`, `hint` (nearest valid name), `ref`, `property` and `index`. A write holding
   `nan` or an infinity raises `bad_value` at once (JSON has no form for them), and a reply that names no waiting request

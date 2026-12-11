@@ -27,6 +27,15 @@ await game.close();
   - Methods: `Destroy()`, `Clone()`, `FindFirstChild()`, `GetChildren()`, `GetDescendants()` and `SetAttribute()`.
 - `Vector3`, `Vector2`, `Color3`, `CFrame` (`new`, `lookAt`, `Angles`, `fromOrientation`, `mul`, `Inverse`), `UDim2`,
   `Enum.X.Y` and `BrickColor.new(name)`.
+- Reads for programs and AIs:
+  - `await inst.get({ all: true })`: an object of every property the class has, defaults filled in (`get()`: what is
+    stored).
+  - An enum property reads as an `EnumItem` with its `Name` and `Value` (`shape == 0` holds; set it back as it came).
+  - `game.describe("Part", { brief: true })`: only what is drawn or commonly scripted, enums with their `items`.
+  - `game.find()` and `game.load()` return instances that know their Name and ClassName.
+- `game.camera.lookAt(eye, target)` aims the CurrentCamera as `CFrame.lookAt` does, placed by r-object; `lookAt(eye, target)`
+  is that value for any CFrame property. `render({ camera: { eye, target } })` draws from a look-at without touching the
+  scene.
 - Errors reject with `RObjectError` (`code`, `hint`, `ref`, `property`, `index`). A write holding `NaN` or an infinity throws
   `bad_value` at once (JSON has no form for them), and a reply that names no waiting request fails the oldest one.
 

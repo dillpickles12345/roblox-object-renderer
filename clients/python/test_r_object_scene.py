@@ -171,6 +171,41 @@ class WireTests(unittest.TestCase):
 		self.assertEqual(game.stats()["value"], "stats")
 		game.close()
 
+	def test_enums_describe_get_all_and_look_at(self):
+		def answer(request):
+			if request["op"] == "get" and request.get("all"):
+				return {"props": {"Shape": {"Enum": 0, "name": "Ball"}, "CastShadow": {"Bool": True}}, "defaulted": ["CastShadow"]}
+			if request["op"] == "get":
+				return {"props": {"Shape": {"Enum": 0, "name": "Ball"}}, "defaulted": []}
+			if request["op"] in ("find", "load"):
+				return {"refs": ["#3"], "items": [{"ref": "#3", "name": "Floor", "class": "Part"}]}
+			return {}
+
+		game, fake = opened(answer)
+		part = Instance.new("Part")
+		shape = part.get("Shape")
+		self.assertEqual((shape, shape.Name, shape.Value), (0, "Ball", 0))
+		self.assertEqual(shape, Enum.PartType.Ball)
+		self.assertEqual(Enum.PartType.Ball, shape)
+		self.assertNotEqual(shape, Enum.PartType.Block)
+		# set back as it came
+		part.Shape = shape
+		every = part.get(all=True)
+		self.assertEqual(every["CastShadow"], True)
+		self.assertEqual(fake.sent[-1], {"op": "get", "ref": part.Ref, "all": True, "id": fake.sent[-1]["id"]})
+		self.assertEqual(fake.sent[-2]["ops"][-1]["props"], {"Shape": {"Enum": 0}})
+		game.describe("Part", brief=True)
+		self.assertEqual(fake.sent[-1]["brief"], True)
+		# found instances know their name and class without another round trip
+		floor = game.find("Workspace.Floor")
+		self.assertEqual((floor.Name, floor.ClassName, floor.Ref), ("Floor", "Part", "#3"))
+		count = len(fake.sent)
+		game.camera.lookAt(Vector3.new(8, 6, 10), [0, 1, 0])
+		game.render(None, 8, 8, camera={"eye": Vector3.new(1, 2, 3), "target": [0, 0, 0]})
+		self.assertEqual(fake.sent[count]["ops"], [{"op": "set", "ref": "Camera", "props": {"CFrame": {"lookAt": {"eye": [8.0, 6.0, 10.0], "target": [0.0, 1.0, 0.0]}}}}])
+		self.assertEqual(fake.sent[count + 1]["camera"], {"eye": [1.0, 2.0, 3.0], "target": [0, 0, 0]})
+		game.close()
+
 	def test_refs_decode_to_the_same_instance(self):
 		game, _ = opened(lambda request: {"props": {"Parent": {"Ref": "Workspace"}}, "defaulted": []} if request["op"] == "get" else {})
 		part = Instance.new("Part")
@@ -224,6 +259,23 @@ class RObjectTests(unittest.TestCase):
 			self.assertEqual(caught.exception.hint, "Color")
 			saved = game.save(os.path.join(folder, "scene.rbxl"))
 			self.assertGreater(saved["bytes"], 0)
+
+	def test_names_defaults_and_a_camera_without_a_matrix(self):
+		with Scene.open(offline=True) as game:
+			ball = Instance.new("Part", game.Workspace, Name="Ball", Shape=Enum.PartType.Ball, Size=Vector3.new(4, 4, 4), Position=Vector3.new(0, 2.5, 0))
+			shape = ball.get("Shape")
+			self.assertEqual((shape.Name, shape), ("Ball", Enum.PartType.Ball))
+			every = ball.get(all=True)
+			self.assertEqual(every["CastShadow"], True)
+			self.assertEqual(every["Material"].Name, "Plastic")
+			brief = game.describe("Part", brief=True)
+			self.assertLess(len(brief["props"]), len(game.describe("Part")["props"]))
+			self.assertEqual(game.find("Workspace.Ball"), ball)
+			game.camera.lookAt([0, 4, 12], [0, 2.5, 0])
+			camera = game.render(None, 96, 72, ids=True)["camera"]
+			look = game.render(None, 96, 72, camera={"eye": [0, 4, 12], "target": [0, 2.5, 0]})["camera"]
+			self.assertEqual(camera["components"], look["components"])
+			self.assertIs(game.pick(48, 36).Instance, ball)
 
 
 if __name__ == "__main__":

@@ -24,7 +24,7 @@ from collections import OrderedDict, deque
 
 PROTOCOL = 1
 
-__all__ = ["Scene", "Instance", "Vector3", "Vector2", "Color3", "CFrame", "UDim2", "Enum", "EnumItem", "BrickColor", "RObjectError", "Hit", "StdioTransport", "find_r_object"]
+__all__ = ["Scene", "Instance", "Vector3", "Vector2", "Color3", "CFrame", "UDim2", "Enum", "EnumItem", "EnumValue", "BrickColor", "RObjectError", "Hit", "StdioTransport", "find_r_object", "look_at"]
 
 
 class RObjectError(Exception):
@@ -332,6 +332,8 @@ class EnumItem:
 	def __eq__(self, other):
 		if isinstance(other, EnumItem):
 			return self.EnumType == other.EnumType and (self.Name == other.Name if self.Name and other.Name else self.Value == other.Value)
+		if isinstance(other, EnumValue):
+			return other == self
 		return False
 
 	def __hash__(self):
@@ -342,6 +344,36 @@ class EnumItem:
 
 	def _json(self):
 		return f"Enum.{self.EnumType}.{self.Name}" if self.Name else {"Enum": self.Value}
+
+
+class EnumValue(int):
+	"""An enum property's value as r-object returns it (`{"Enum": 0, "name": "Ball"}`): its number, which it equals, with the
+	item's `Name`; it also equals the EnumItem of that name (`part.Shape == Enum.PartType.Ball`)."""
+
+	def __new__(cls, value, name=None):
+		item = super().__new__(cls, value)
+		item.Name = name
+		return item
+
+	@property
+	def Value(self):
+		return int(self)
+
+	def __eq__(self, other):
+		if isinstance(other, EnumItem):
+			return other.Name == self.Name if other.Name and self.Name else other.Value == int(self)
+		return int(self) == other
+
+	def __ne__(self, other):
+		return not self == other
+
+	__hash__ = int.__hash__
+
+	def __repr__(self):
+		return f"{self.Name}({int(self)})" if self.Name else str(int(self))
+
+	def _json(self):
+		return {"Enum": int(self)}
 
 
 class _EnumType:
@@ -398,6 +430,8 @@ def encode(value):
 
 def decode(value, scene):
 	"""The protocol's tagged JSON as Python values."""
+	if isinstance(value, dict) and set(value) == {"Enum", "name"}:
+		return EnumValue(value["Enum"], value["name"])
 	if not isinstance(value, dict) or len(value) != 1:
 		return value
 	(tag, inner), = value.items()
@@ -418,8 +452,14 @@ def decode(value, scene):
 	if tag in ("String", "Bool", "Float32", "Float64", "Int32", "Int64", "Content", "ContentId", "BrickColor"):
 		return inner
 	if tag == "Enum":
-		return inner
+		return EnumValue(inner)
 	return value
+
+
+def look_at(eye, target):
+	"""A CFrame value r-object makes as CFrame.lookAt(eye, target) does, for any CFrame property: `{"lookAt": {"eye": ..,
+	"target": ..}}` (Vector3s or [x, y, z])."""
+	return {"lookAt": {"eye": [float(x) for x in eye], "target": [float(x) for x in target]}}
 
 
 def _line(request):
@@ -524,7 +564,12 @@ class _Camera:
 		self._scene = scene
 
 	def lookAt(self, eye, target):
-		self._scene.Workspace.CurrentCamera.CFrame = CFrame.lookAt(eye, target)
+		"""Aims the CurrentCamera from `eye` at `target` (Vector3s or [x, y, z]): r-object places it as CFrame.lookAt does, as
+		its render's lookAt camera is placed (docs/scene.md "Values")."""
+		camera = self._scene.Workspace.CurrentCamera
+		camera._scene._enqueue({"op": "set", "ref": camera._ref, "props": {"CFrame": look_at(eye, target)}})
+		for name in ("CFrame", "Position", "Orientation"):
+			camera._props.pop(name, None)
 
 	@property
 	def fov(self):
@@ -747,7 +792,8 @@ class Scene:
 		if isinstance(camera, Instance):
 			request["camera"] = {"instance": camera._ref}
 		elif camera is not None:
-			request["camera"] = camera
+			# a lookAt or cFrame needs no "mode" (docs/scene.md "render"); Vector3s go as [x, y, z]
+			request["camera"] = {key: list(value) if isinstance(value, Vector3) else value for key, value in camera.items()} if isinstance(camera, dict) else camera
 		if base64_png:
 			request["out"] = {"base64": True}
 		elif out:
@@ -788,15 +834,31 @@ class Scene:
 			request["parent"] = parent._ref
 		if mode == "replace":
 			self._instances.clear()
-		return [self._instance(ref) for ref in self._call(request)["refs"]]
+		return self._items(self._call(request))
 
 	def find(self, path):
 		"""The instance at a dotted path (`Workspace.Model.Part`), or None."""
-		refs = self._call({"op": "find", "path": path})["refs"]
-		return self._instance(refs[0]) if refs else None
+		found = self._items(self._call({"op": "find", "path": path}))
+		return found[0] if found else None
 
-	def describe(self, class_name):
-		return self._call({"op": "describe", "class": class_name})
+	def _items(self, reply):
+		"""The Instances a load or find reply names, each told its Name and ClassName (`items`)."""
+		instances = []
+		for item in reply.get("items") or [{"ref": ref} for ref in reply["refs"]]:
+			instance = self._instance(item["ref"], item.get("class"))
+			if instance._class is None and item.get("class"):
+				object.__setattr__(instance, "_class", item["class"])
+			if item.get("name") is not None:
+				instance._props.setdefault("Name", item["name"])
+			instances.append(instance)
+		return instances
+
+	def describe(self, class_name, brief=False):
+		"""The properties of a class (types, defaults, enum items); `brief`: only those drawn or commonly scripted."""
+		request = {"op": "describe", "class": class_name}
+		if brief:
+			request["brief"] = True
+		return self._call(request)
 
 	def stats(self):
 		return self._call({"op": "stats"})
@@ -878,8 +940,15 @@ class Instance:
 			self._props.pop("Position", None)
 			self._props.pop("Orientation", None)
 
-	def get(self, name):
-		"""A property read from r-object (the queued writes sent first)."""
+	def get(self, name=None, all=False):
+		"""A property read from r-object (the queued writes sent first). Without a name, a dict of every stored property; with
+		`all=True`, of every property the class has, defaults filled in."""
+		if name is None:
+			request = {"op": "get", "ref": self._ref}
+			if all:
+				request["all"] = True
+			props = self._scene._call(request)["props"]
+			return {key: decode(value, self._scene) for key, value in props.items()}
 		reply = self._scene._call({"op": "get", "ref": self._ref, "props": [name]})
 		value = decode(reply["props"].get(name), self._scene)
 		self._props[name] = value

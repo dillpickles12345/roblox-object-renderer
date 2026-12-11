@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { CFrame, Color3, Enum, Instance, RObjectError, Scene, Vector3, findRObject } from "./r-object-scene.mjs";
+import { CFrame, Color3, Enum, EnumItem, Instance, RObjectError, Scene, Vector3, findRObject, lookAt } from "./r-object-scene.mjs";
 
 /** A reply line sent as it is (no id added). */
 class Raw {
@@ -149,6 +149,38 @@ test("the camera handle reads and writes the field of view", async () => {
 	await game.close();
 });
 
+test("enums come with their names; describe brief, get all, look-at and found items", async () => {
+	const fake = fakeRObject((request) => {
+		if (request.op === "get" && request.all) return { props: { Shape: { Enum: 0, name: "Ball" }, CastShadow: { Bool: true } }, defaulted: ["CastShadow"] };
+		if (request.op === "get") return { props: { Shape: { Enum: 0, name: "Ball" } }, defaulted: [] };
+		if (request.op === "find" || request.op === "load") return { refs: ["#3"], items: [{ ref: "#3", name: "Floor", class: "Part" }] };
+		return {};
+	});
+	const game = await Scene.open({ transport: fake });
+	const part = Instance.new("Part");
+	const shape = await part.get("Shape");
+	assert.ok(shape instanceof EnumItem);
+	assert.equal(shape.Name, "Ball");
+	assert.ok(shape == 0);
+	// set back as it came: by its name
+	part.Shape = shape;
+	const every = await part.get({ all: true });
+	assert.equal(every.CastShadow, true);
+	assert.deepEqual(fake.sent.at(-1), { op: "get", ref: part.$ref, all: true, id: fake.sent.at(-1).id });
+	assert.deepEqual(JSON.parse(JSON.stringify(fake.sent.at(-2).ops.at(-1).props)), { Shape: "Ball" });
+	await game.describe("Part", { brief: true });
+	assert.equal(fake.sent.at(-1).brief, true);
+	const floor = await game.find("Workspace.Floor");
+	assert.deepEqual([floor.Name, floor.ClassName, floor.$ref], ["Floor", "Part", "#3"]);
+	const count = fake.sent.length;
+	game.camera.lookAt(Vector3.new(8, 6, 10), [0, 1, 0]);
+	await game.render({ width: 8, height: 8, camera: { eye: Vector3.new(1, 2, 3), target: [0, 0, 0] } });
+	assert.deepEqual(fake.sent[count].ops, [{ op: "set", ref: "Camera", props: { CFrame: { lookAt: { eye: [8, 6, 10], target: [0, 1, 0] } } } }]);
+	assert.deepEqual(fake.sent[count + 1].camera, { eye: [1, 2, 3], target: [0, 0, 0] });
+	assert.deepEqual(lookAt([1, 2, 3], Vector3.new(0, 0, 0)), { lookAt: { eye: [1, 2, 3], target: [0, 0, 0] } });
+	await game.close();
+});
+
 test("CFrame helpers follow Roblox's conventions", () => {
 	const eye = Vector3.new(8, 6, 10);
 	const target = Vector3.new(0, 1, 0);
@@ -184,6 +216,19 @@ test("a scene draws and picks", { skip: !existsSync(rObject) && "no r-object bin
 		await assert.rejects(game.flush(), (error) => error.hint === "Color");
 		const saved = await game.save(path.join(folder, "scene.rbxl"));
 		assert.ok(saved.bytes > 0);
+		// enum names, every property with its default, a brief describe, a camera aimed without a matrix
+		assert.equal((await ball.get("Shape")).Name, "Ball");
+		const every = await ball.get({ all: true });
+		assert.equal(every.CastShadow, true);
+		assert.equal(every.Material.Name, "Plastic");
+		assert.ok((await game.describe("Part", { brief: true })).props.length < (await game.describe("Part")).props.length);
+		assert.equal(await game.find("Workspace.Ball"), ball);
+		ball.Position = Vector3.new(0, 2.5, 0);
+		game.camera.lookAt([0, 4, 12], [0, 2.5, 0]);
+		const current = await game.render({ width: 96, height: 72, ids: true });
+		const look = await game.render({ width: 96, height: 72, camera: { eye: [0, 4, 12], target: [0, 2.5, 0] } });
+		assert.deepEqual(current.camera.components, look.camera.components);
+		assert.equal((await game.pick(48, 36)).Instance, ball);
 	} finally {
 		await game.close();
 		rmSync(folder, { recursive: true, force: true });
