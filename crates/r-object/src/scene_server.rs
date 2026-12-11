@@ -38,14 +38,14 @@ fn keys_of(op: &str) -> Option<&'static [&'static str]> {
 	Some(match op {
 		"hello" => &["protocol"],
 		"new" => &["kind", "lighting", "materials"],
-		"describe" => &["class"],
+		"describe" => &["class", "brief"],
 		"batch" => &["ops", "atomic"],
 		"close" | "stats" | "release" => &[],
 		"render" => &["view", "camera", "stream", "exact", "strict", "out"],
 		"pick" => &["points", "stream"],
 		"create" => &["class", "parent", "ref", "props", "attributes"],
 		"set" => &["ref", "props", "attributes"],
-		"get" => &["ref", "props"],
+		"get" => &["ref", "props", "all"],
 		"destroy" => &["ref"],
 		"clone" => &["ref", "as", "parent"],
 		"find" => &["path", "under", "name", "class", "recursive"],
@@ -88,6 +88,17 @@ fn is_service(editor: &Editor, referent: Ref) -> bool {
 fn fixed(editor: &Editor, referent: Ref, name: &str, what: &str) -> OpError {
 	let class = editor.document().dom.get_by_ref(referent).map_or("DataModel", |instance| instance.class.as_str());
 	OpError::new("read_only", format!("{name} is {}: it cannot be {what}", if referent == editor.document().dom.root_ref() { "the root".to_string() } else { format!("a service ({class})") })).on(name)
+}
+
+/// Where an `r-object scene` process puts renders naming no file (in a folder of its own, `<pid>`): `<state dir>/scene` when
+/// the state dir was `chosen` (`--state-dir`, `R_OBJECT_STATE_DIR`) or lies outside the binary's `checkout`; else the OS
+/// temp dir's `r-object-scene`, so frames do not pile up in a checkout's `.cache`, which keeps the caches.
+pub fn frames_root(state_dir: &Path, chosen: bool, checkout: Option<&Path>) -> PathBuf {
+	let plain = |path: &Path| crate::output::plain_path(path);
+	match checkout {
+		Some(checkout) if !chosen && plain(state_dir).starts_with(plain(checkout)) => std::env::temp_dir().join("r-object-scene"),
+		_ => state_dir.join("scene"),
+	}
 }
 
 /// A refused request: one of the protocol's error codes (docs/scene.md) and what it was about.
@@ -499,8 +510,11 @@ impl Planned {
 	}
 }
 
-/// The names a `get` asks for; `None`: every stored one.
+/// The names a `get` asks for; `None`: every stored one, or with `"all"` every one it reads.
 fn wanted(request: &Value) -> Result<Option<Vec<String>>, OpError> {
+	if flag(request, "all")? && !matches!(request.get("props"), None | Some(Value::Null)) {
+		return Err(bad("get takes \"props\" (the names to read) or \"all\": true (every one), not both"));
+	}
 	match request.get("props") {
 		Some(Value::Array(names)) => Ok(Some(names.iter().map(|name| name.as_str().map(str::to_string).ok_or_else(|| bad("props is a list of names"))).collect::<Result<_, _>>()?)),
 		None | Some(Value::Null) => Ok(None),
@@ -525,7 +539,9 @@ pub struct SceneServer {
 	scenes: HashMap<String, SceneState>,
 	renderer: Option<Renderer>,
 	assets: r_object_assets::Assets,
-	state_dir: PathBuf,
+	/// Where renders naming no file go, each process in a folder of its own: `<state dir>/scene` unless the host
+	/// names another ([`SceneServer::frames_under`])
+	frames_root: PathBuf,
 	offline: bool,
 	frames: u64,
 	/// The renders written to the default place, oldest first, and the scene of each ([`KEPT_FRAMES`])
@@ -542,6 +558,15 @@ fn optional_string<'a>(request: &'a Value, key: &str) -> Result<Option<&'a str>,
 		None | Some(Value::Null) => Ok(None),
 		Some(Value::String(text)) => Ok(Some(text)),
 		Some(other) => Err(bad(format!("\"{key}\" is a string, not {other}"))),
+	}
+}
+
+/// A request's true-or-false field, false when it is not given.
+fn flag(request: &Value, key: &str) -> Result<bool, OpError> {
+	match request.get(key) {
+		None | Some(Value::Null) => Ok(false),
+		Some(Value::Bool(flag)) => Ok(*flag),
+		Some(other) => Err(bad(format!("\"{key}\" is true or false, not {other}"))),
 	}
 }
 
@@ -619,6 +644,16 @@ fn reparent(editor: &mut Editor, referent: Ref, parent: Ref) -> Result<(), OpErr
 	})
 }
 
+/// Every -0 in a reply made 0: a rotation's zeros (`[-0.0, 90, 0]`) read as a plain number.
+fn positive_zeros(value: &mut Value) {
+	match value {
+		Value::Number(number) if number.as_f64().is_some_and(|number| number == 0.0 && number.is_sign_negative()) => *value = json!(0.0),
+		Value::Array(items) => items.iter_mut().for_each(positive_zeros),
+		Value::Object(map) => map.values_mut().for_each(positive_zeros),
+		_ => {}
+	}
+}
+
 /// A request's `view` as a [`ViewRequest`] (its serde form).
 fn view_of(request: &Value) -> Result<ViewRequest, OpError> {
 	let view = request.get("view").ok_or_else(|| bad("missing \"view\" ({\"width\": .., \"height\": ..})"))?;
@@ -656,6 +691,45 @@ fn instance_camera(editor: &Editor, referent: Ref) -> Option<CameraSpec> {
 	Some(CameraSpec::CFrame { components: [p.x, p.y, p.z, o.x.x, o.x.y, o.x.z, o.y.x, o.y.y, o.y.z, o.z.x, o.z.y, o.z.z], fov, near: None })
 }
 
+/// A render's `camera` object as a [`CameraSpec`]. Without a `mode`, an `eye` and a `target` make a lookAt and
+/// `components` a cFrame.
+fn camera_spec(spec: &Value) -> Result<CameraSpec, OpError> {
+	let mut spec = spec.clone();
+	if let Value::Object(map) = &mut spec
+		&& !map.contains_key("mode")
+	{
+		let mode = if map.contains_key("eye") && map.contains_key("target") {
+			"lookAt"
+		} else if map.contains_key("components") {
+			"cFrame"
+		} else {
+			return Err(bad(format!("camera: name a \"mode\" (\"lookAt\", \"cFrame\" or \"orbit\"), or give \"eye\" and \"target\" (a lookAt) or \"components\" (a cFrame), not {spec}")));
+		};
+		map.insert("mode".into(), json!(mode));
+	}
+	serde_json::from_value(spec).map_err(|error| bad(format!("camera: {error} (a CameraSpec: {{\"mode\": \"cFrame\" | \"lookAt\" | \"orbit\", ..}})")))
+}
+
+/// The one line of a render's `warnings` that says it is drawn without assets: how many, the first few by their
+/// content ids, and where the reasons are (`stats.missing`).
+fn missing_warning(missing: &[String], offline: bool) -> String {
+	let mut ids: Vec<&str> = Vec::new();
+	for reason in missing {
+		for (at, _) in reason.match_indices("rbxasset") {
+			let id = reason[at..].split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ')' | '(' | '"' | '\'')).next().unwrap_or_default().trim_end_matches([':', '.']);
+			if !ids.contains(&id) {
+				ids.push(id);
+			}
+		}
+	}
+	let count = if ids.is_empty() { missing.len() } else { ids.len() };
+	let mut line = format!("{count} asset{} missing{}", if count == 1 { "" } else { "s" }, if offline { " offline" } else { "" });
+	if !ids.is_empty() {
+		line += &format!(": {}{}", ids.iter().take(3).copied().collect::<Vec<_>>().join(", "), if ids.len() > 3 { ", .." } else { "" });
+	}
+	line + " (see stats.missing)"
+}
+
 /// A camera's spec as the reply names it.
 fn camera_json(camera: &Camera) -> Value {
 	json!({ "mode": "cFrame", "components": camera.cframe_components(), "fov": camera.fov })
@@ -664,18 +738,24 @@ fn camera_json(camera: &Camera) -> Value {
 impl SceneServer {
 	/// A server whose renderer starts with the first `hello` or frame. Default images go under `state_dir`.
 	pub fn new(assets: r_object_assets::Assets, state_dir: PathBuf, offline: bool) -> Self {
-		Self { scenes: HashMap::new(), renderer: None, assets, state_dir, offline, frames: 0, written: VecDeque::new() }
+		Self { scenes: HashMap::new(), renderer: None, assets, frames_root: state_dir.join("scene"), offline, frames: 0, written: VecDeque::new() }
 	}
 
 	/// A server drawing with `renderer` (a test's, a host's).
 	pub fn with_renderer(renderer: Renderer, state_dir: PathBuf, offline: bool) -> Self {
 		let assets = renderer.assets.clone();
-		Self { scenes: HashMap::new(), renderer: Some(renderer), assets, state_dir, offline, frames: 0, written: VecDeque::new() }
+		Self { scenes: HashMap::new(), renderer: Some(renderer), assets, frames_root: state_dir.join("scene"), offline, frames: 0, written: VecDeque::new() }
 	}
 
-	/// Where renders go when a request names no file: `<state dir>/scene/<pid>`, removed when the server goes.
+	/// Renders naming no file go to `<root>/<pid>` rather than `<state dir>/scene/<pid>`.
+	pub fn frames_under(mut self, root: PathBuf) -> Self {
+		self.frames_root = root;
+		self
+	}
+
+	/// Where renders go when a request names no file: `<root>/<pid>`, removed when the server goes.
 	fn frames_dir(&self) -> PathBuf {
-		self.state_dir.join("scene").join(std::process::id().to_string())
+		self.frames_root.join(std::process::id().to_string())
 	}
 
 	/// The renderer, opened on first use.
@@ -702,6 +782,10 @@ impl SceneServer {
 				}
 			}
 			Err(OpError::new("internal", message))
+		});
+		let outcome = outcome.map(|mut reply| {
+			positive_zeros(&mut reply);
+			reply
 		});
 		match outcome {
 			Ok(Value::Object(fields)) => {
@@ -730,7 +814,7 @@ impl SceneServer {
 		match op {
 			"hello" => self.hello(request),
 			"new" => self.new_scene(&scene, request),
-			"describe" => Ok(value::describe(string(request, "class")?)?),
+			"describe" => Ok(value::describe(string(request, "class")?, flag(request, "brief")?)?),
 			"batch" => self.batch(&scene, request),
 			"close" => {
 				self.scenes.remove(&scene).ok_or_else(|| OpError::new("unknown_scene", format!("no scene {scene:?}")))?;
@@ -859,7 +943,7 @@ impl SceneServer {
 				return Err(at(bad(format!("an atomic batch holds edits and reads ({}), not {name:?}, which is not undone if a later op fails", ATOMIC_OPS.join(", ")))));
 			}
 			if name == "describe" {
-				value::describe(string(op, "class").map_err(at)?).map_err(|error| at(error.into()))?;
+				value::describe(string(op, "class").map_err(at)?, flag(op, "brief").map_err(at)?).map_err(|error| at(error.into()))?;
 				continue;
 			}
 			let scene = optional_string(op, "scene").map_err(at)?.unwrap_or(scene).to_string();
@@ -909,6 +993,7 @@ impl SceneServer {
 		let stream_name = optional_string(request, "stream")?.unwrap_or("main").to_string();
 		let exact = request.get("exact").and_then(Value::as_bool).unwrap_or(false);
 		let strict = request.get("strict").and_then(Value::as_bool).unwrap_or(false);
+		let offline = self.offline;
 		self.open_renderer()?;
 		self.frames += 1;
 		let frame_number = self.frames;
@@ -927,10 +1012,20 @@ impl SceneServer {
 			Some(Value::String(word)) if word == "stream" => stream_camera.ok_or_else(|| bad(format!("stream {stream_name:?} has no camera yet")))?,
 			Some(Value::Object(map)) if map.contains_key("instance") => {
 				let name = map["instance"].as_str().ok_or_else(|| bad("camera.instance is a ref string"))?;
-				let referent = state.resolve(name)?;
-				instance_camera(&state.editor, referent).ok_or_else(|| bad(format!("{name:?} is not a Camera with a CFrame")).on(name))?
+				// the CurrentCamera, as when no camera is named: the default orbit and a warning without a usable one
+				let (camera, why) = if name == "Camera" {
+					current_camera(&state.editor)
+				} else {
+					let referent = state.resolve(name)?;
+					match instance_camera(&state.editor, referent) {
+						Some(spec) => (spec, None),
+						None => (CameraSpec::default(), Some(format!("no usable camera: {name}'s CFrame is not set; drawn from the default orbit framing the scene (set its CFrame, or pass another \"camera\")"))),
+					}
+				};
+				warnings.extend(why);
+				camera
 			}
-			Some(spec) => serde_json::from_value(spec.clone()).map_err(|error| bad(format!("camera: {error} (a CameraSpec: {{\"mode\": \"cFrame\" | \"lookAt\" | \"orbit\", ..}})")))?,
+			Some(spec) => camera_spec(spec)?,
 		};
 		let stream = state.streams.entry(stream_name.clone()).or_insert_with(Stream::new);
 		stream.camera = Some(view.camera.clone());
@@ -972,6 +1067,9 @@ impl SceneServer {
 		stream.missing = missing.clone();
 		if strict && !missing.is_empty() {
 			return Err(OpError::new("missing_assets", format!("assets unavailable: {}", missing.join("; "))));
+		}
+		if !missing.is_empty() {
+			warnings.push(missing_warning(&missing, offline));
 		}
 		let image = images.pop().ok_or_else(|| OpError::new("render_failed", "the renderer drew no image"))?;
 		let encode_started = Instant::now();
@@ -1165,18 +1263,30 @@ fn get(state: &mut SceneState, request: &Value) -> OpResult {
 	let mut defaulted = Vec::new();
 	let asked = wanted(request)?;
 	let every = asked.is_none();
-	let mut wanted: Vec<String> = asked.unwrap_or_else(|| {
-		let mut all: Vec<String> = instance.properties.keys().map(|name| name.to_string()).collect();
-		all.sort();
-		let mut names = vec!["Name".to_string(), "ClassName".to_string(), "Parent".to_string()];
-		if props::is_a(instance, "BasePart") {
-			names.extend(["Position".to_string(), "Orientation".to_string()]);
+	let all = flag(request, "all")?;
+	let wanted: Vec<String> = match asked {
+		Some(names) => names,
+		None => {
+			let mut stored: Vec<String> = instance.properties.keys().map(|name| name.to_string()).collect();
+			stored.sort();
+			let mut names = vec!["Name".to_string(), "ClassName".to_string(), "Parent".to_string()];
+			let part = props::is_a(instance, "BasePart");
+			if part {
+				names.extend(["Position".to_string(), "Orientation".to_string()]);
+			}
+			if all {
+				// every name describe lists, a default for each one not set
+				if part {
+					names.extend(["Rotation".to_string(), "BrickColor".to_string()]);
+				}
+				names.extend(value::listed_names(&class)?.into_iter().map(str::to_string));
+			}
+			names.extend(stored);
+			names
 		}
-		names.extend(all);
-		names
-	});
-	wanted.dedup();
-	for property in &wanted {
+	};
+	let mut seen = HashSet::new();
+	for property in wanted.iter().filter(|name| seen.insert(name.as_str())) {
 		if let Some(value) = value::derived(instance, property, &mut name_ref) {
 			found.insert(property.clone(), value);
 			continue;
@@ -1209,7 +1319,7 @@ fn get(state: &mut SceneState, request: &Value) -> OpResult {
 				}
 			},
 		};
-		found.insert(property.clone(), value::to_json(value, &mut name_ref));
+		found.insert(property.clone(), value::property_json(&class, stored, value, &mut name_ref));
 	}
 	Ok(json!({ "props": found, "defaulted": defaulted }))
 }
@@ -1290,8 +1400,20 @@ fn find(state: &mut SceneState, request: &Value) -> OpResult {
 			}
 		}
 	}
-	let refs: Vec<String> = found.into_iter().map(|referent| state.refs.name_of(&state.editor, referent)).collect();
-	Ok(json!({ "refs": refs }))
+	Ok(listing(state, found))
+}
+
+/// The reply naming `found`: `refs`, and `items` with each one's ref, name and class.
+fn listing(state: &mut SceneState, found: Vec<Ref>) -> Value {
+	let mut refs = Vec::with_capacity(found.len());
+	let mut items = Vec::with_capacity(found.len());
+	for referent in found {
+		let reference = state.refs.name_of(&state.editor, referent);
+		let (name, class) = state.editor.document().dom.get_by_ref(referent).map(|instance| (instance.name.clone(), instance.class.to_string())).unwrap_or_default();
+		items.push(json!({ "ref": reference, "name": name, "class": class }));
+		refs.push(reference);
+	}
+	json!({ "refs": refs, "items": items })
 }
 
 fn tree(state: &mut SceneState, request: &Value) -> OpResult {
@@ -1339,8 +1461,8 @@ fn load(state: &mut SceneState, request: &Value) -> OpResult {
 		state.streams.clear();
 	}
 	state.warm = true;
-	let refs: Vec<String> = tops.into_iter().filter(|&referent| state.editor.document().dom.get_by_ref(referent).is_some()).map(|referent| state.refs.name_of(&state.editor, referent)).collect();
-	Ok(json!({ "refs": refs }))
+	let tops: Vec<Ref> = tops.into_iter().filter(|&referent| state.editor.document().dom.get_by_ref(referent).is_some()).collect();
+	Ok(listing(state, tops))
 }
 
 fn save(state: &mut SceneState, request: &Value) -> OpResult {
@@ -1515,7 +1637,7 @@ mod tests {
 		let blue = rbx_dom_weak::types::Color3::from(rbx_dom_weak::types::BrickColor::from_name("Bright blue").unwrap().to_color3uint8());
 		assert_eq!(
 			reply["props"],
-			json!({"Position": {"Vector3": [3.0, 1.0, 0.0]}, "Shape": {"Enum": 0}, "Color": {"Color3": [blue.r, blue.g, blue.b]}, "BrickColor": {"BrickColor": 23}, "Parent": {"Ref": "Workspace"}, "Name": {"String": "Ball"}, "Reflectance": {"Float32": 0.0}})
+			json!({"Position": {"Vector3": [3.0, 1.0, 0.0]}, "Shape": {"Enum": 0, "name": "Ball"}, "Color": {"Color3": [blue.r, blue.g, blue.b]}, "BrickColor": {"BrickColor": 23}, "Parent": {"Ref": "Workspace"}, "Name": {"String": "Ball"}, "Reflectance": {"Float32": 0.0}})
 		);
 		assert_eq!(reply["defaulted"], json!(["Reflectance"]));
 		let camera = ok(&mut server, json!({"op": "get", "ref": "Workspace", "props": ["CurrentCamera"]}));
@@ -1682,7 +1804,8 @@ mod tests {
 		assert!(copy["map"][&wheel].as_str().unwrap().starts_with('#'));
 		let found = ok(&mut server, json!({"op": "find", "under": "Workspace", "class": "Model"}));
 		assert_eq!(found["refs"], json!(["car", "car2"]));
-		assert_eq!(ok(&mut server, json!({"op": "find", "path": "Workspace.Ball"}))["refs"], json!(["ball"]));
+		let ball = ok(&mut server, json!({"op": "find", "path": "Workspace.Ball"}));
+		assert_eq!((&ball["refs"], &ball["items"]), (&json!(["ball"]), &json!([{"ref": "ball", "name": "Ball", "class": "Part"}])));
 		let gone = ok(&mut server, json!({"op": "destroy", "ref": "car"}));
 		assert_eq!(gone["destroyed"], json!(["car", wheel]));
 		assert_eq!(code(&mut server, json!({"op": "get", "ref": "car"})), "unknown_ref");
@@ -1707,6 +1830,7 @@ mod tests {
 		ok(&mut server, json!({"op": "new", "scene": "other", "kind": "model"}));
 		let added = ok(&mut server, json!({"op": "load", "scene": "other", "bytes": ball}));
 		let reference = added["refs"][0].as_str().unwrap().to_string();
+		assert_eq!(added["items"], json!([{"ref": reference, "name": "Ball", "class": "Part"}]));
 		assert_eq!(ok(&mut server, json!({"op": "get", "scene": "other", "ref": reference, "props": ["Name"]}))["props"]["Name"], json!({"String": "Ball"}));
 		ok(&mut server, json!({"op": "load", "scene": "other", "path": dir.join("scene.rbxl"), "mode": "replace"}));
 		assert_eq!(ok(&mut server, json!({"op": "find", "scene": "other", "path": "Workspace.Red"}))["refs"].as_array().unwrap().len(), 1);
@@ -1902,10 +2026,129 @@ mod tests {
 			ok(&mut server, json!({"op": "set", "ref": "red", "props": {"Transparency": 0.1 * frame as f64}}));
 			let exact = ok(&mut server, render(true, "exact"))["stats"]["missing"].clone();
 			assert!(!exact.as_array().unwrap().is_empty(), "offline, the decal's texture and the meshes are missing");
-			let kept = ok(&mut server, render(false, "kept"))["stats"]["missing"].clone();
+			let reply = ok(&mut server, render(false, "kept"));
+			let kept = reply["stats"]["missing"].clone();
 			assert_eq!(kept, exact, "kept frame {frame}");
+			// one short line says so among the warnings
+			let lines: Vec<&str> = reply["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|line| line.ends_with("(see stats.missing)")).collect();
+			assert_eq!(lines.len(), 1, "{reply}");
+			assert!(lines[0].contains(" missing offline: rbxasset") && lines[0].contains("rbxassetid://"), "{}", lines[0]);
 		}
 		assert_eq!(code(&mut server, json!({"op": "render", "view": {"width": 32, "height": 24}, "camera": serde_json::to_value(look()).unwrap(), "stream": "kept", "strict": true, "out": {"none": true}})), "missing_assets");
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// The missing-assets warning: a count, the first few ids, where the rest are.
+	#[test]
+	fn the_missing_assets_warning_is_one_short_line() {
+		let reasons = ["rbxassetid://1: not on disk (offline)".to_string(), "mesh rbxassetid://2: offline; rbxassetid://2 again".to_string(), "rbxassetid://3, rbxassetid://4".to_string()];
+		assert_eq!(missing_warning(&reasons, true), "4 assets missing offline: rbxassetid://1, rbxassetid://2, rbxassetid://3, .. (see stats.missing)");
+		assert_eq!(missing_warning(&reasons[..1], false), "1 asset missing: rbxassetid://1 (see stats.missing)");
+		assert_eq!(missing_warning(&["out of GPU memory".to_string()], false), "1 asset missing (see stats.missing)");
+	}
+
+	/// `describe` lists an enum's items and, `brief`, what is drawn or scripted; `get` names an enum's item.
+	#[test]
+	fn enums_are_named_and_describe_can_be_brief() {
+		let (mut server, dir) = server("enums");
+		red_and_blue(&mut server, "place");
+		let full = ok(&mut server, json!({"op": "describe", "class": "Part"}));
+		let brief = ok(&mut server, json!({"op": "describe", "class": "Part", "brief": true}));
+		assert!(brief["props"].as_array().unwrap().len() < full["props"].as_array().unwrap().len());
+		let shape = brief["props"].as_array().unwrap().iter().find(|entry| entry["name"] == "Shape").unwrap().clone();
+		assert_eq!((&shape["enum"], &shape["items"][0], &shape["default"]["name"]), (&json!("PartType"), &json!("Ball"), &json!("Block")));
+		assert_eq!(code(&mut server, json!({"op": "describe", "class": "Part", "brief": 1})), "bad_request");
+		ok(&mut server, json!({"op": "batch", "atomic": true, "ops": [{"op": "describe", "class": "Part", "brief": true}]}));
+		// the item's name comes back, and what get returns is what set takes
+		let shape = ok(&mut server, json!({"op": "get", "ref": "ball", "props": ["Shape", "Material"]}))["props"].clone();
+		assert_eq!(shape, json!({"Shape": {"Enum": 0, "name": "Ball"}, "Material": {"Enum": 272, "name": "SmoothPlastic"}}));
+		ok(&mut server, json!({"op": "set", "ref": "red", "props": shape}));
+		assert_eq!(ok(&mut server, json!({"op": "get", "ref": "red", "props": ["Shape"]}))["props"]["Shape"]["name"], json!("Ball"));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// `get` with `all` reads every property describe lists, with the class's default for each one not set.
+	#[test]
+	fn get_of_all_fills_in_the_defaults() {
+		let (mut server, dir) = server("all");
+		red_and_blue(&mut server, "place");
+		let reply = ok(&mut server, json!({"op": "get", "ref": "ball", "all": true}));
+		let props = reply["props"].as_object().unwrap();
+		let listed = ok(&mut server, json!({"op": "describe", "class": "Part"}))["props"].as_array().unwrap().len();
+		assert!(props.len() >= listed, "{} of {listed}", props.len());
+		for name in ["Name", "ClassName", "Parent", "Position", "Orientation", "Rotation", "BrickColor", "Size", "Shape", "CastShadow", "Reflectance", "Anchored"] {
+			assert!(props.contains_key(name), "{name}: {reply}");
+		}
+		assert_eq!(props["CastShadow"], json!({"Bool": true}));
+		let defaulted = reply["defaulted"].as_array().unwrap();
+		assert!(defaulted.contains(&json!("CastShadow")) && !defaulted.contains(&json!("Size")), "{defaulted:?}");
+		// without all, only what is stored
+		assert!(!ok(&mut server, json!({"op": "get", "ref": "ball"}))["props"].as_object().unwrap().contains_key("CastShadow"));
+		assert_eq!(code(&mut server, json!({"op": "get", "ref": "ball", "all": true, "props": ["Size"]})), "bad_request");
+		assert_eq!(code(&mut server, json!({"op": "batch", "atomic": true, "ops": [{"op": "get", "ref": "ball", "all": "yes"}]})), "bad_request");
+		ok(&mut server, json!({"op": "batch", "atomic": true, "ops": [{"op": "get", "ref": "ball", "all": true}]}));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A reply's -0 reads 0; load and find name what they found by name and class too.
+	#[test]
+	fn replies_have_no_negative_zero() {
+		let (mut server, dir) = server("zero");
+		red_and_blue(&mut server, "place");
+		ok(&mut server, json!({"op": "set", "ref": "ball", "props": {"CFrame": [-0.0, 1, -0.0, 1, -0.0, 0, 0, 1, -0.0, 0, 0, 1]}}));
+		let reply = ok(&mut server, json!({"op": "batch", "ops": [{"op": "get", "ref": "ball", "props": ["Position", "Orientation", "CFrame"]}]}));
+		let text = reply.to_string();
+		assert!(!text.contains("-0.0") && !text.contains("-0,") && !text.contains("-0]"), "{text}");
+		assert_eq!(reply["results"][0]["props"]["Position"], json!({"Vector3": [0.0, 1.0, 0.0]}));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// Renders naming no file stay out of a checkout: the temp dir unless the state dir was chosen or is elsewhere.
+	#[test]
+	fn default_frames_stay_out_of_the_checkout() {
+		let checkout = std::env::temp_dir().join("r-object-frames-checkout");
+		let cache = checkout.join(".cache");
+		assert_eq!(frames_root(&cache, false, Some(&checkout)), std::env::temp_dir().join("r-object-scene"));
+		assert_eq!(frames_root(&cache, true, Some(&checkout)), cache.join("scene"));
+		let user = std::env::temp_dir().join("user-cache").join("state");
+		assert_eq!(frames_root(&user, false, Some(&checkout)), user.join("scene"));
+		assert_eq!(frames_root(&user, false, None), user.join("scene"));
+		let (server, dir) = server("frames-root");
+		let server = server.frames_under(std::env::temp_dir().join("r-object-scene"));
+		assert_eq!(server.frames_dir(), std::env::temp_dir().join("r-object-scene").join(std::process::id().to_string()));
+		let _ = std::fs::remove_dir_all(&dir);
+	}
+
+	/// A render camera without a mode is a lookAt with an eye and a target, a cFrame with components; a Camera's CFrame
+	/// set by `lookAt` draws as that lookAt; `{"instance": "Camera"}` without a usable one warns as no camera does.
+	#[test]
+	fn cameras_need_no_mode_and_take_a_look_at() {
+		let (mut server, dir) = drawing("camera-modes");
+		red_and_blue(&mut server, "place");
+		let view = json!({"width": 32, "height": 24});
+		let render = |server: &mut SceneServer, camera: Value| ok(server, json!({"op": "render", "view": view, "camera": camera, "out": {"none": true}}));
+		let look_at = render(&mut server, json!({"mode": "lookAt", "eye": [8, 6, 10], "target": [0, 1, 0]}))["camera"].clone();
+		assert_eq!(render(&mut server, json!({"eye": [8, 6, 10], "target": [0, 1, 0]}))["camera"], look_at);
+		let components = look_at["components"].clone();
+		assert_eq!(render(&mut server, json!({"components": components, "fov": 70}))["camera"], look_at);
+		assert_eq!(code(&mut server, json!({"op": "render", "view": view, "camera": {"fov": 50}})), "bad_request");
+		// the CurrentCamera aimed without a matrix
+		ok(&mut server, json!({"op": "set", "ref": "Camera", "props": {"CFrame": {"lookAt": {"eye": [8, 6, 10], "target": [0, 1, 0]}}, "FieldOfView": 70}}));
+		let current = ok(&mut server, json!({"op": "render", "view": view, "out": {"none": true}}));
+		assert_eq!(current["camera"], look_at);
+		assert_eq!(render(&mut server, json!({"instance": "Camera"}))["camera"], look_at);
+		// no usable CurrentCamera: the default orbit and the warning, as with no camera
+		let warned = |reply: &Value| reply["warnings"].as_array().unwrap().iter().any(|warning| warning.as_str().unwrap().starts_with("no usable camera"));
+		ok(&mut server, json!({"op": "destroy", "ref": "Camera"}));
+		let none = ok(&mut server, json!({"op": "render", "view": view, "out": {"none": true}}));
+		let named = render(&mut server, json!({"instance": "Camera"}));
+		assert!(warned(&none) && warned(&named), "{named}");
+		assert_eq!(named["camera"], none["camera"]);
+		ok(&mut server, json!({"op": "create", "class": "Camera", "ref": "unset"}));
+		assert!(warned(&render(&mut server, json!({"instance": "unset"}))));
+		assert_eq!(code(&mut server, json!({"op": "render", "view": view, "camera": {"instance": "nobody"}})), "unknown_ref");
+		red_and_blue(&mut server, "model");
+		assert!(warned(&render(&mut server, json!({"instance": "Camera"}))));
 		let _ = std::fs::remove_dir_all(&dir);
 	}
 }

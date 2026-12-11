@@ -13,7 +13,10 @@ r-object scene [--offline] [--state-dir DIR]
 
 - `--offline`: no downloads. Assets that are not on disk or in a Roblox install are drawn without their texture. Render
   replies list them under `stats.missing`.
-- `--state-dir`: where caches and default render output go (as for every r-object command).
+- `--state-dir`: where caches go (as for every r-object command), and renders that name no file (`<state dir>/scene/<pid>/`).
+  Without `--state-dir` or `R_OBJECT_STATE_DIR`, an r-object built in a checkout keeps its caches in the checkout's `.cache` but
+  puts those renders in the OS temp dir (`<temp>/r-object-scene/<pid>/`); a standalone r-object uses its usual per-user state dir
+  for both.
 
 ## Quick start
 
@@ -61,7 +64,7 @@ Each client finds r-object through `$R_OBJECT_BIN`, then the checkout's `target/
 ## Wire protocol
 
 There is one JSON object per line each way. Every request may carry an `"id"`, and its reply carries the same id.
-Replies come in request order. A line that is not JSON has no id to answer under: its reply is
+Replies come in request order, and a number in a reply is never -0 (a rotation's zeros read `0`). A line that is not JSON has no id to answer under: its reply is
 `{"id": null, "ok": false, "error": {"code": "bad_request", ..}}`. A key an op does not read (`"parnet"`) is refused with
 `bad_request`, and the nearest key it reads is the `hint`.
 
@@ -127,14 +130,18 @@ stored the way a saved file stores it: Color as Color3uint8, MaterialService's `
 | --- | --- | --- |
 | Vector3 / Vector2 | `{"Vector3": [x, y, z]}` | `[x, y, z]` |
 | Color3 | `{"Color3": [r, g, b]}` (0-1) | `[r, g, b]`, `"#rrggbb"` |
-| CFrame | `{"CFrame": {"position": [..], "orientation": [[row0], [row1], [row2]]}}` | `[x, y, z]`, or 12 numbers `x y z R00 .. R22` |
-| Enum | `{"Enum": 288}` | `"Neon"`, `"Enum.Material.Neon"`, `288` |
+| CFrame | `{"CFrame": {"position": [..], "orientation": [[row0], [row1], [row2]]}}` | `[x, y, z]`, 12 numbers `x y z R00 .. R22`, or `{"lookAt": {"eye": [x, y, z], "target": [x, y, z]}}` |
+| Enum | `{"Enum": 288, "name": "Neon"}` (`get` adds the item's name; `set` takes it with or without) | `"Neon"`, `"Enum.Material.Neon"`, `288` |
 | BrickColor | `{"BrickColor": 23}` | `"Bright blue"` |
 | UDim2 | `{"UDim2": [[xs, xo], [ys, yo]]}` | `[xs, xo, ys, yo]` |
 | Ref | `{"Ref": "ball"}` | `"ball"`, `null` |
 | Content | `{"Content": ..}` | `"rbxassetid://123"` |
 | Bool, numbers, String | `{"Float32": 0.5}` | `0.5`, `true`, `"text"` |
 | Sequences | `{"NumberSequence": ..}` | as playback JSON writes them ([playback.md](playback.md)) |
+
+`{"lookAt": ..}` is `CFrame.lookAt(eye, target)`, as a Roblox client places it, for any CFrame property: an AI can aim
+`Camera` (the CurrentCamera) with `{"op": "set", "ref": "Camera", "props": {"CFrame": {"lookAt": {"eye": [8, 6, 10],
+"target": [0, 1, 0]}}}}` without building a matrix. A render's `lookAt` camera is placed the same way.
 
 Relative local content (`file://textures/brick.png`, or a bare file name in the working directory) is drawn from the
 working directory of the `r-object scene` process, as `r-object render` draws a file's, including the content of loaded files. A
@@ -157,20 +164,39 @@ Some names are **derived**: they are not stored but converted on the way in and 
 | `new` | `kind`: `place` (Workspace, Camera, Lighting, MaterialService) or `model` (an empty root); `lighting`: `default` or `none`; `materials`: `2022` or `legacy` | `game`, `workspace` |
 | `create` | `class`, `parent` (default the Workspace, or the root of a model), `ref`, `props`, `attributes` | `ref` |
 | `set` | `ref`, `props`, `attributes` (`null` removes) | |
-| `get` | `ref`, `props` (default: every stored one, and one r-object's reflection database does not know as it is stored) | `props` (tagged), `defaulted` (those not set, read from class defaults) |
+| `get` | `ref`, `props` (default: every stored one, and one r-object's reflection database does not know as it is stored), or `all: true` (every property `describe` lists and every derived name, defaults filled in) | `props` (tagged), `defaulted` (those not set, read from class defaults) |
 | `destroy` | `ref` (not the root or a service) | `destroyed`: the refs gone, descendants included |
 | `clone` | `ref`, `as` (the copy's ref), `parent` | `ref`, `map` (original ref to copy ref) |
-| `find` | `path` (`"Workspace.Model.Part"`), or `under` + `name` / `class` (IsA) + `recursive` | `refs` |
+| `find` | `path` (`"Workspace.Model.Part"`), or `under` + `name` / `class` (IsA) + `recursive` | `refs`, `items`: `{ref, name, class}` |
 | `tree` | `ref` (default `game`), `depth` | `nodes`: `{ref, class, name, children \| childCount}` |
-| `describe` | `class` | `class`, `superclass`, `props` (types and defaults), `derived` |
+| `describe` | `class`, `brief` | `class`, `superclass`, `props` (types, defaults, enum items), `derived`; `omitted` when brief |
 | `batch` | `ops`, `atomic` | `results`; on error, `index` |
-| `load` | `path` or `bytes` (base64), `parent`, `mode`: `add` or `replace` | `refs` of what came in |
+| `load` | `path` or `bytes` (base64), `parent`, `mode`: `add` or `replace` | `refs` of what came in, `items`: `{ref, name, class}` |
 | `save` | `path` and/or `format` (`rbxm`, `rbxmx`, `rbxl`, `rbxlx`), `refs` (default the whole scene), `out: "base64"` | `path`, `bytes`, or `data` |
 | `render` | `view`, `camera`, `stream`, `exact`, `strict`, `out` | `file` or `data`, `width`, `height`, `camera`, `generation`, `stats`, `warnings` |
 | `pick` | `points` `[[x, y], ..]`, `stream` | `hits`: `{ref, name, class, path, position, distance}` or `null` (sky) |
 | `stats` | | `instances`, `parts`, `generation`, `streams`, `frames`, `renderer` (memory) |
 | `release` | | Lets go now of what a quiet process lets go of (see "Wire protocol") |
 | `close` | | Drops the scene, and its renders in the default place |
+
+### describe
+
+`props` lists every property the API gets and sets on the class by its own name, each with:
+
+- `name`, `type` (`Enum`, `Vector3`, `CFrame`, ..), `from` (the class that has it).
+- `enum` and `items`: for an Enum, its name and its items' names in the order of their numbers.
+- `default`: the class's default, as `get` returns it.
+- `stored`: the name a file stores it under, when another (`BrickColor` is stored as `Color`).
+- `read` and `write`: whether a Roblox **script** may read or set it. They say nothing of the API: `get` and `set` take
+  every listed property. `read: false` marks what only files hold (`Capabilities`, `HistoryId`, `UniqueId`).
+
+`derived` names the names converted on the way in and out (Position, Orientation, ..; see "Values").
+
+With `"brief": true`, only what is drawn or commonly scripted is listed: it leaves out what scripts cannot read, what
+is deprecated or hidden (`brickColor`, `FormFactor`, `Velocity`, the surface inputs and their params), Instance's own
+bookkeeping (`Archivable`, `Tags`, `Attributes`, `Capabilities`, ..), and a few switches (`Locked`, `PivotOffset`,
+`RootPriority`, `AudioCanCollide`, `EnableFluidForces`, a Camera's VR ones). `omitted` says how many it left out. A
+Part's 61 become 23. The full list stays the default.
 
 ### batch
 
@@ -194,15 +220,17 @@ If any op would fail, nothing is applied. An atomic batch holds only `create`, `
     drawn as given. Without a usable one
     (a model scene, a CurrentCamera that is nil or destroyed, or one whose CFrame is not set), the frame is drawn from
     the default orbit, which frames the scene's bounds, and the reply's `warnings` say so.
-  - `{"instance": ref}`: another Camera.
+  - `{"instance": ref}`: another Camera. One without a CFrame set is drawn from the default orbit with a warning, and
+    `{"instance": "Camera"}` is the same as no camera (the default orbit and the warning without a usable one).
   - `"stream"`: the stream's last camera.
   - Any `CameraSpec` (`{"mode": "lookAt", "eye", "target", "fov"}`, `{"mode": "cFrame", "components": [12]}` or
-    `{"mode": "orbit", ..}`). Orbit frames the scene's bounds.
+    `{"mode": "orbit", ..}`). Orbit frames the scene's bounds. Without `mode`, one with `eye` and `target` is a lookAt
+    and one with `components` a cFrame.
 - `out`:
   - `{"file": path}`
   - `{"base64": true}`: the PNG in `data`.
   - `{"none": true}`: timings and picking only.
-  - Default: `<state dir>/scene/<pid>/frame-<n>.png`. Only the newest 8 are kept. A scene's are deleted when it is
+  - Default: `<state dir>/scene/<pid>/frame-<n>.png` (or `<temp>/r-object-scene/<pid>/`, see `--state-dir`). Only the newest 8 are kept. A scene's are deleted when it is
     closed, and the folder when the process ends.
 - `stream` (default `main`): an independent run of frames, each with its own last camera and kept GPU state, such as a
   main view and a thumbnail.
@@ -211,7 +239,8 @@ If any op would fail, nothing is applied. An atomic batch holds only `create`, `
   match exact frames pixel for pixel.
 - `strict`: fail with `missing_assets` instead of drawing without them.
 - `stats.missing`: the assets the frame is drawn without. A kept frame names the same ones as an exact frame of the
-  scene would, frame after frame.
+  scene would, frame after frame. `warnings` then holds one short line about them too:
+  `2 assets missing offline: rbxassetid://1, rbxassetid://2 (see stats.missing)`.
 - `stats.ms` splits the time into walk (scene to draw list), warm (asset loads), gpu, encode and total.
 
 ### pick
@@ -228,7 +257,8 @@ world point on the surface under the pixel, and `distance` is its distance from 
 
 ## Tests
 
-- `scene::value`: value parsing in both forms, storage under file names and types, derived names, hints.
+- `scene::value`: value parsing in both forms, storage under file names and types, derived names, hints; an enum
+  item's name read back; a CFrame's `lookAt` placed as a render's lookAt; what a brief `describe` keeps.
 - `scene::edit`:
   - A kept scene equals a fresh extraction after 240 random edits.
   - A single edit steps one slot.
@@ -242,8 +272,10 @@ world point on the surface under the pixel, and `distance` is its distance from 
   - **Pixel identity**: an API-built place and model, drawn exactly and kept, before and after a move, equal pixel for
     pixel what `job::run` (the `r-object render` path) draws from the saved `.rbxl` / `.rbxm`.
   - Pick finds the ball's surface and never a stale hit, also after a quiet process let go of the last ids.
-  - Default renders keep the newest and go with the scene and the process; a render without a usable camera warns;
-    kept frames name their missing assets as exact frames do.
+  - Default renders keep the newest and go with the scene and the process, and stay out of a checkout; a render
+    without a usable camera warns, `{"instance": "Camera"}` too; a camera without a mode; kept frames name their
+    missing assets as exact frames do, with one line in `warnings`.
+  - `get` of `all` with defaults; enum names and a brief `describe`; `items` of `load` and `find`; no -0 in replies.
 - `crates/r-object/tests/scene_protocol.rs`: the binary over stdin, with the same scene saved and drawn by
   `r-object render --no-service`. The two PNGs are compared byte for byte, lines without `"op"` still reach the worker, and a
   line that is not JSON gets the scene protocol's reply.

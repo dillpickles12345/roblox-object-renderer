@@ -70,7 +70,8 @@ struct SceneArgs {
 	/// Use only what is on disk: no downloads
 	#[arg(long)]
 	offline: bool,
-	/// The state dir: caches, and the default folder of frames (<state dir>/scene/<pid>)
+	/// The state dir: caches, and the default folder of frames (<state dir>/scene/<pid>; without it or R_OBJECT_STATE_DIR,
+	/// a binary in a checkout puts them in <temp>/r-object-scene/<pid>)
 	#[arg(long)]
 	state_dir: Option<PathBuf>,
 }
@@ -2584,7 +2585,10 @@ fn run(command: Command) -> Result<()> {
 		Command::ViewportWorker(args) => r_object::viewport::serve(assets(args.offline)?, &mut ()),
 		Command::Scene(args) => {
 			let assets = assets(args.offline)?;
-			let mut server = r_object::scene_server::SceneServer::new(assets.clone(), output::state_dir(), args.offline);
+			let state = output::state_dir();
+			let chosen = args.state_dir.is_some() || std::env::var_os("R_OBJECT_STATE_DIR").is_some_and(|dir| !dir.is_empty());
+			let frames = r_object::scene_server::frames_root(&state, chosen, output::checkout_dir().as_deref());
+			let mut server = r_object::scene_server::SceneServer::new(assets.clone(), state, args.offline).frames_under(frames);
 			r_object::viewport::serve(assets, &mut server)
 		}
 	}

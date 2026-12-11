@@ -276,7 +276,7 @@ fn expected(ty: VariantType, enumeration: Option<&str>) -> String {
 		VariantType::Vector3 => "Vector3 ([x, y, z] or {\"Vector3\": [x, y, z]})".into(),
 		VariantType::Vector2 => "Vector2 ([x, y])".into(),
 		VariantType::Color3 | VariantType::Color3uint8 => "Color3 ([r, g, b] from 0 to 1, \"#rrggbb\" or {\"Color3\": [r, g, b]})".into(),
-		VariantType::CFrame | VariantType::OptionalCFrame => "CFrame ([x, y, z], 12 numbers x y z R00 .. R22, or {\"CFrame\": {\"position\": [..], \"orientation\": [[..], [..], [..]]}})".into(),
+		VariantType::CFrame | VariantType::OptionalCFrame => "CFrame ([x, y, z], 12 numbers x y z R00 .. R22, {\"lookAt\": {\"eye\": [x, y, z], \"target\": [x, y, z]}} or {\"CFrame\": {\"position\": [..], \"orientation\": [[..], [..], [..]]}})".into(),
 		VariantType::Enum => match enumeration {
 			Some(name) => format!("Enum.{name} (an item's name, \"Enum.{name}.Item\" or its number)"),
 			None => "an enum item's number".into(),
@@ -358,6 +358,28 @@ fn sample(ty: VariantType) -> Option<Variant> {
 /// `json` as a value of type `ty` (the tagged form, or the shorthand for the type).
 pub(crate) fn parse(json: &Value, ty: VariantType, enumeration: Option<&str>, refs: &dyn Fn(&str) -> Option<Ref>) -> Result<Variant, ValueError> {
 	let refuse = || ValueError::new("bad_value", format!("{json} is not {}", expected(ty, enumeration))).expecting(expected(ty, enumeration));
+	// an enum item as `get` returns it, with its name: the number and the name must name one item
+	if let Value::Object(map) = json
+		&& ty == VariantType::Enum
+		&& map.len() == 2
+		&& map.contains_key("Enum")
+		&& let Some(name) = map.get("name")
+	{
+		let item = enum_item(&map["Enum"], enumeration)?;
+		if enum_item(name, enumeration)? != item {
+			return Err(ValueError::new("bad_value", format!("{json}: the number and the name are two items")).expecting(expected(ty, enumeration)));
+		}
+		return Ok(Variant::Enum(item));
+	}
+	// CFrame.lookAt(eye, target), as a Roblox client places it
+	if let Value::Object(map) = json
+		&& matches!(ty, VariantType::CFrame | VariantType::OptionalCFrame)
+		&& map.len() == 1
+		&& let Some(look) = map.get("lookAt")
+	{
+		let cframe = look_at(look).ok_or_else(refuse)?;
+		return Ok(if ty == VariantType::OptionalCFrame { Variant::OptionalCFrame(Some(cframe)) } else { Variant::CFrame(cframe) });
+	}
 	// the tagged form: one key naming the type
 	if let Value::Object(map) = json
 		&& map.len() == 1
@@ -433,6 +455,22 @@ pub(crate) fn parse(json: &Value, ty: VariantType, enumeration: Option<&str>, re
 	Ok(value)
 }
 
+/// `{"eye": [x, y, z], "target": [x, y, z]}` as the CFrame `CFrame.lookAt(eye, target)` makes, the camera a render's
+/// `lookAt` places; None for anything else.
+fn look_at(json: &Value) -> Option<CFrame> {
+	let map = json.as_object()?;
+	if map.keys().any(|key| key != "eye" && key != "target") {
+		return None;
+	}
+	let point = |key: &str| match numbers(map.get(key)?).as_deref() {
+		Some(&[x, y, z]) if x.is_finite() && y.is_finite() && z.is_finite() => Some([x, y, z]),
+		_ => None,
+	};
+	let camera = crate::render::camera::CameraSpec::LookAt { eye: point("eye")?, target: point("target")?, fov: 70.0 }.place(None, 1, 1);
+	let c = camera.cframe_components();
+	Some(CFrame::new(Vector3::new(c[0], c[1], c[2]), Matrix3::new(Vector3::new(c[3], c[4], c[5]), Vector3::new(c[6], c[7], c[8]), Vector3::new(c[9], c[10], c[11]))))
+}
+
 /// `value` as type `ty` where one converts to the other losslessly or as a file would (a Color3 to the Color3uint8
 /// a part stores, rounded), else `bad_value`.
 fn coerce(value: Variant, ty: VariantType) -> Result<Variant, ValueError> {
@@ -473,6 +511,35 @@ pub(crate) fn to_json(value: &Variant, refs: &mut dyn FnMut(Ref) -> Option<Strin
 		}
 		other => serde_json::to_value(other).unwrap_or_else(|error| json!({ "unreadable": error.to_string() })),
 	}
+}
+
+/// The items of `Enum.<enumeration>` by name, in the order of their numbers.
+fn enum_items(enumeration: &str) -> Vec<&'static str> {
+	let Some(descriptor) = props::database().enums.get(enumeration) else {
+		return Vec::new();
+	};
+	let mut items: Vec<(&'static str, u32)> = descriptor.items.iter().map(|(name, value)| (*name, *value)).collect();
+	items.sort_by_key(|&(name, value)| (value, name));
+	items.into_iter().map(|(name, _)| name).collect()
+}
+
+/// The name of item `value` of `Enum.<enumeration>` (the first by name when two share the number).
+fn enum_item_name(enumeration: &str, value: u32) -> Option<&'static str> {
+	props::database().enums.get(enumeration)?.items.iter().filter(|(_, item)| **item == value).map(|(name, _)| *name).min()
+}
+
+/// [`to_json`] of the value `class` stores under `stored`: an enum item with its name too (`{"Enum": 0, "name":
+/// "Ball"}`), which `set` takes back.
+pub(crate) fn property_json(class: &str, stored: &str, value: &Variant, refs: &mut dyn FnMut(Ref) -> Option<String>) -> Value {
+	let mut json = to_json(value, refs);
+	if let Variant::Enum(item) = value
+		&& let Some(descriptor) = class_of(class).ok().and_then(|class| find(class, stored))
+		&& let DataType::Enum(enumeration) = &descriptor.data_type
+		&& let Some(name) = enum_item_name(enumeration, item.to_u32())
+	{
+		json["name"] = json!(name);
+	}
+	json
 }
 
 /// The stored name `get` reads for `name` on `class` (`Size` for `size`, `Use2022MaterialsXml` for `Use2022Materials`,
@@ -548,46 +615,86 @@ pub(crate) fn attribute(json: &Value) -> Result<Option<Variant>, ValueError> {
 	}))
 }
 
-/// `describe`: a class's properties as the API sets and gets them (docs/scene.md).
-pub(crate) fn describe(class: &str) -> Result<Value, ValueError> {
-	let descriptor = class_of(class)?;
+/// Every property of `class` the API gets and sets by its own name (no alias, nothing unstored), the class's own first
+/// and each class's by name: its descriptor, the class it comes from and the name it is stored under.
+fn listed(class: &'static ClassDescriptor<'static>) -> Vec<(&'static PropertyDescriptor<'static>, &'static str, &'static str)> {
 	let database = props::database();
 	let mut properties = Vec::new();
 	let mut seen = std::collections::HashSet::new();
-	for owner in database.superclasses_iter(descriptor) {
+	for owner in database.superclasses_iter(class) {
 		let mut own: Vec<_> = owner.properties.values().collect();
 		own.sort_by_key(|property| property.name);
 		for property in own {
 			if matches!(property.kind, PropertyKind::Alias { .. }) || !seen.insert(property.name) {
 				continue;
 			}
-			let route = route(descriptor, property);
-			if matches!(route, Route::NotStored) {
-				continue;
+			match route(class, property) {
+				Route::Direct(stored) | Route::Migrate(_, _, stored) => properties.push((property, owner.name, stored.name)),
+				Route::NotStored => {}
 			}
-			let (ty, enumeration) = match &property.data_type {
-				DataType::Enum(name) => ("Enum".to_string(), Some(*name)),
-				other => (format!("{:?}", other.ty()), None),
-			};
-			let stored = match route {
-				Route::Direct(stored) | Route::Migrate(_, _, stored) => stored.name,
-				Route::NotStored => unreachable!("skipped above"),
-			};
-			let mut entry = json!({ "name": property.name, "type": ty, "from": owner.name, "read": !matches!(property.scriptability, Scriptability::None) });
-			if let Some(name) = enumeration {
-				entry["enum"] = json!(name);
-			}
-			if stored != property.name {
-				entry["stored"] = json!(stored);
-			}
-			if let Some(value) = default(class, stored) {
-				entry["default"] = to_json(value, &mut |_| None);
-			}
-			properties.push(entry);
 		}
 	}
+	properties
+}
+
+/// The names [`listed`] gives `class`: what `get` with `"all"` reads besides the derived ones.
+pub(crate) fn listed_names(class: &str) -> Result<Vec<&'static str>, ValueError> {
+	Ok(listed(class_of(class)?).into_iter().map(|(property, _, _)| property.name).collect())
+}
+
+/// Properties a brief `describe` leaves out although scripts read them: neither drawn nor commonly scripted (editing
+/// locks, physics and audio switches, VR).
+const NOT_BRIEF: [&str; 8] = ["Locked", "RootPriority", "AudioCanCollide", "EnableFluidForces", "PivotOffset", "HeadLocked", "HeadScale", "VRTiltAndRollEnabled"];
+
+/// Whether a brief `describe` keeps `property` (of `owner`): what is drawn or commonly scripted. It leaves out what
+/// scripts cannot read, what is deprecated or hidden (`brickColor`, `FormFactor`, `Velocity`, the surface inputs and
+/// their params), Instance's own bookkeeping (`Archivable`, `Tags`, `Attributes`, `Capabilities`; Name and Parent are
+/// derived names) and [`NOT_BRIEF`].
+fn brief(property: &PropertyDescriptor<'static>, owner: &str) -> bool {
+	use rbx_reflection::PropertyTag;
+	!matches!(property.scriptability, Scriptability::None | Scriptability::Write)
+		&& ![PropertyTag::Deprecated, PropertyTag::Hidden, PropertyTag::NotScriptable].iter().any(|tag| property.tags.contains(tag))
+		&& owner != "Instance"
+		&& !NOT_BRIEF.contains(&property.name)
+		&& !["SurfaceInput", "ParamA", "ParamB"].iter().any(|suffix| property.name.ends_with(suffix))
+}
+
+/// `describe`: a class's properties as the API sets and gets them (docs/scene.md); `brief`, only those [`brief`] keeps.
+pub(crate) fn describe(class: &str, brief_only: bool) -> Result<Value, ValueError> {
+	let descriptor = class_of(class)?;
+	let mut properties = Vec::new();
+	let mut omitted = 0;
+	for (property, owner, stored) in listed(descriptor) {
+		if brief_only && !brief(property, owner) {
+			omitted += 1;
+			continue;
+		}
+		let (ty, enumeration) = match &property.data_type {
+			DataType::Enum(name) => ("Enum".to_string(), Some(*name)),
+			other => (format!("{:?}", other.ty()), None),
+		};
+		// read and write: what a Roblox script may do with it; the API gets and sets every listed property
+		let read = !matches!(property.scriptability, Scriptability::None | Scriptability::Write);
+		let write = !matches!(property.scriptability, Scriptability::None | Scriptability::Read);
+		let mut entry = json!({ "name": property.name, "type": ty, "from": owner, "read": read, "write": write });
+		if let Some(name) = enumeration {
+			entry["enum"] = json!(name);
+			entry["items"] = json!(enum_items(name));
+		}
+		if stored != property.name {
+			entry["stored"] = json!(stored);
+		}
+		if let Some(value) = default(class, stored) {
+			entry["default"] = property_json(class, stored, value, &mut |_| None);
+		}
+		properties.push(entry);
+	}
 	let derived: Vec<&str> = DERIVED.iter().filter(|(_, owner)| props::class_is_a(class, owner)).map(|(name, _)| *name).chain(props::class_is_a(class, "BasePart").then_some("BrickColor")).collect();
-	Ok(json!({ "class": descriptor.name, "superclass": descriptor.superclass, "props": properties, "derived": derived }))
+	let mut reply = json!({ "class": descriptor.name, "superclass": descriptor.superclass, "props": properties, "derived": derived });
+	if brief_only {
+		reply["omitted"] = json!(omitted);
+	}
+	Ok(reply)
 }
 
 #[cfg(test)]
@@ -694,6 +801,33 @@ mod tests {
 		assert_eq!((wrong.code, wrong.hint.as_deref()), ("bad_value", Some("Neon")));
 		assert_eq!(error(&part, "Shape", json!("Enum.Material.Neon")).code, "bad_value");
 		assert_eq!(error(&part, "Shape", json!(99)).code, "bad_value");
+		// what get returns, the item's name with its number, reads back; a number and a name of two items do not
+		let shown = property_json("Part", "Shape", &ball, &mut |_| None);
+		assert_eq!(shown, json!({"Enum": 0, "name": "Ball"}));
+		assert_eq!(set(&part, "Shape", shown).1, ball);
+		assert_eq!(error(&part, "Shape", json!({"Enum": 0, "name": "Block"})).code, "bad_value");
+		assert_eq!(property_json("Part", "Material", &Variant::Enum(Enum::from_u32(288)), &mut |_| None), json!({"Enum": 288, "name": "Neon"}));
+	}
+
+	/// `{"lookAt": {"eye", "target"}}` sets any CFrame as `CFrame.lookAt` does, which is how a render's lookAt camera
+	/// is placed.
+	#[test]
+	fn a_cframe_takes_a_look_at() {
+		let camera = instance("Camera");
+		let (name, value, _) = set(&camera, "CFrame", json!({"lookAt": {"eye": [8, 6, 10], "target": [0, 1, 0]}}));
+		assert_eq!(name, "CFrame");
+		let Variant::CFrame(cframe) = value else { panic!("{value:?}") };
+		let placed = crate::render::camera::CameraSpec::LookAt { eye: [8.0, 6.0, 10.0], target: [0.0, 1.0, 0.0], fov: 70.0 }.place(None, 4, 3);
+		let o = cframe.orientation;
+		assert_eq!([cframe.position.x, cframe.position.y, cframe.position.z, o.x.x, o.x.y, o.x.z, o.y.x, o.y.y, o.y.z, o.z.x, o.z.y, o.z.z], placed.cframe_components());
+		// it looks down its -Z at the target
+		let look = -Vec3::new(o.x.z, o.y.z, o.z.z);
+		assert!(look.abs_diff_eq((Vec3::new(0.0, 1.0, 0.0) - Vec3::new(8.0, 6.0, 10.0)).normalize(), 1e-6));
+		assert!(matches!(set(&part(), "PivotOffset", json!({"lookAt": {"eye": [0, 0, 0], "target": [0, 0, -1]}})).1, Variant::CFrame(_)));
+		for wrong in [json!({"lookAt": {"eye": [0, 0, 0]}}), json!({"lookAt": {"eye": [0, 0, 0], "target": [1, 0, 0], "up": [0, 1, 0]}}), json!({"lookAt": [0, 0, 0]})] {
+			assert_eq!(error(&camera, "CFrame", wrong.clone()).code, "bad_value", "{wrong}");
+		}
+		assert_eq!(error(&camera, "FieldOfView", json!({"lookAt": {"eye": [0, 0, 0], "target": [1, 0, 0]}})).code, "bad_value");
 	}
 
 	/// A field of view set on an instance is kept in Roblox's 1-120 degrees, as `r-object render`'s playback writes it.
@@ -805,15 +939,44 @@ mod tests {
 
 	#[test]
 	fn describe_lists_what_set_takes() {
-		let described = describe("Part").unwrap();
+		let described = describe("Part", false).unwrap();
 		assert_eq!(described["superclass"], json!("FormFactorPart"));
 		let props = described["props"].as_array().unwrap();
 		let material = props.iter().find(|entry| entry["name"] == "Material").unwrap();
-		assert_eq!((material["type"].as_str(), material["enum"].as_str(), &material["default"]), (Some("Enum"), Some("Material"), &json!({"Enum": 256})));
+		assert_eq!((material["type"].as_str(), material["enum"].as_str(), &material["default"]), (Some("Enum"), Some("Material"), &json!({"Enum": 256, "name": "Plastic"})));
+		// an enum's items by name, in the order of their numbers
+		let shape = props.iter().find(|entry| entry["name"] == "Shape").unwrap();
+		assert_eq!(shape["items"][0], json!("Ball"));
+		assert!(material["items"].as_array().unwrap().contains(&json!("Neon")));
 		let color = props.iter().find(|entry| entry["name"] == "Color").unwrap();
 		assert_eq!(color["default"], json!({"Color3": [163.0 / 255.0f32, 162.0 / 255.0f32, 165.0 / 255.0f32]}));
+		assert_eq!((&color["read"], &color["write"]), (&json!(true), &json!(true)));
+		// stored, so the API gets and sets it, but no script can
+		let capabilities = props.iter().find(|entry| entry["name"] == "Capabilities").unwrap();
+		assert_eq!((&capabilities["read"], &capabilities["write"]), (&json!(false), &json!(false)));
 		assert!(props.iter().all(|entry| entry["name"] != "Color3uint8" && entry["name"] != "Position"));
 		assert!(described["derived"].as_array().unwrap().contains(&json!("Position")));
-		assert_eq!(describe("Prat").unwrap_err().code, "unknown_class");
+		assert!(described.get("omitted").is_none());
+		assert_eq!(describe("Prat", false).unwrap_err().code, "unknown_class");
+	}
+
+	/// A brief describe keeps what is drawn or commonly scripted, and says how many it left out.
+	#[test]
+	fn a_brief_describe_keeps_what_is_drawn_or_scripted() {
+		let full = describe("Part", false).unwrap();
+		let brief = describe("Part", true).unwrap();
+		let names = |described: &Value| described["props"].as_array().unwrap().iter().map(|entry| entry["name"].as_str().unwrap().to_string()).collect::<Vec<_>>();
+		let kept = names(&brief);
+		for name in ["Shape", "Size", "CFrame", "Color", "Material", "MaterialVariant", "Transparency", "Reflectance", "CastShadow", "Anchored", "CanCollide", "TopSurface"] {
+			assert!(kept.iter().any(|kept| kept == name), "{name} kept: {kept:?}");
+		}
+		for name in ["Capabilities", "HistoryId", "SourceAssetId", "UniqueId", "Archivable", "Tags", "Attributes", "TopSurfaceInput", "TopParamA", "brickColor", "FormFactor", "Velocity", "Locked", "PivotOffset"] {
+			assert!(!kept.iter().any(|kept| kept == name), "{name} left out: {kept:?}");
+		}
+		assert_eq!(brief["omitted"].as_u64().unwrap() as usize, names(&full).len() - kept.len());
+		assert!(kept.len() * 2 < names(&full).len(), "{} of {}", kept.len(), names(&full).len());
+		assert_eq!(brief["derived"], full["derived"]);
+		let camera = names(&describe("Camera", true).unwrap());
+		assert!(camera.contains(&"CFrame".to_string()) && camera.contains(&"FieldOfView".to_string()) && !camera.contains(&"HeadScale".to_string()), "{camera:?}");
 	}
 }
