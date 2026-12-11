@@ -1,0 +1,156 @@
+"""Tests for r_object_scene: the wire form against a fake r-object, then (when an r-object binary is found) a scene drawn for real.
+
+	python -I clients/python/test_r_object_scene.py
+"""
+
+import json
+import math
+import os
+import queue
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import r_object_scene
+from r_object_scene import CFrame, Color3, Enum, Instance, RObjectError, Scene, Vector3
+
+
+class FakeRObject:
+	"""A transport that records requests and answers them from `answer(request) -> fields | RObjectError`."""
+
+	def __init__(self, answer=None):
+		self.sent = []
+		self.replies = queue.Queue()
+		self.answer = answer or (lambda request: {})
+
+	def send(self, line):
+		request = json.loads(line)
+		self.sent.append(request)
+		fields = self.answer(request)
+		if isinstance(fields, RObjectError):
+			reply = {"id": request["id"], "ok": False, "error": {"code": fields.code, "message": fields.message, "hint": fields.hint, "index": fields.index}}
+		else:
+			reply = dict(fields, id=request["id"], ok=True)
+		self.replies.put(json.dumps(reply))
+
+	def lines(self):
+		while True:
+			line = self.replies.get()
+			if line is None:
+				return
+			yield line
+
+	def close(self):
+		self.replies.put(None)
+
+	def ops(self):
+		return [request["op"] for request in self.sent]
+
+
+def opened(answer=None):
+	fake = FakeRObject(answer)
+	return Scene.open(transport=fake), fake
+
+
+class WireTests(unittest.TestCase):
+	def test_writes_are_queued_and_sent_as_one_batch_before_the_next_read(self):
+		game, fake = opened()
+		part = Instance.new("Part", game.Workspace, Name="Block", Size=Vector3.new(4, 1, 2), Color=Color3.fromRGB(255, 0, 0))
+		part.Position = Vector3.new(0, 5, 0)
+		part.Material = Enum.Material.Neon
+		self.assertEqual(fake.ops(), ["hello", "new"])
+		game.render(os.path.join(tempfile.gettempdir(), "x.png"), 64, 48)
+		self.assertEqual(fake.ops(), ["hello", "new", "batch", "render"])
+		batch = fake.sent[2]["ops"]
+		self.assertEqual(batch[0], {"op": "create", "class": "Part", "ref": part.Ref, "parent": "Workspace", "props": {"Name": "Block", "Size": {"Vector3": [4.0, 1.0, 2.0]}, "Color": {"Color3": [1.0, 0.0, 0.0]}}})
+		self.assertEqual(batch[1], {"op": "set", "ref": part.Ref, "props": {"Position": {"Vector3": [0.0, 5.0, 0.0]}}})
+		self.assertEqual(batch[2]["props"], {"Material": "Enum.Material.Neon"})
+		self.assertEqual(fake.sent[3]["view"], {"width": 64, "height": 48})
+		game.close()
+
+	def test_values_set_or_told_read_without_a_round_trip(self):
+		game, fake = opened(lambda request: {"props": {"Transparency": {"Float32": 0.25}}, "defaulted": []} if request["op"] == "get" else {})
+		part = Instance.new("Part", game.Workspace, Name="P")
+		self.assertEqual(part.Name, "P")
+		self.assertEqual(part.Parent, game.Workspace)
+		self.assertIs(game.Workspace.CurrentCamera, game.Workspace.CurrentCamera)
+		self.assertEqual(game.Workspace.CurrentCamera.Ref, "Camera")
+		self.assertEqual(fake.ops(), ["hello", "new"])
+		self.assertEqual(part.Transparency, 0.25)
+		self.assertEqual(fake.ops(), ["hello", "new", "batch", "get"])
+		game.close()
+
+	def test_errors_name_the_failing_write(self):
+		def answer(request):
+			if request["op"] == "batch":
+				return RObjectError("unknown_property", 'Part has no property "Colour"', hint="Color", index=1)
+			return {}
+
+		game, fake = opened(answer)
+		part = Instance.new("Part")
+		part.Colour = Color3.new(1, 0, 0)
+		with self.assertRaises(RObjectError) as caught:
+			game.flush()
+		self.assertEqual((caught.exception.code, caught.exception.hint, caught.exception.index), ("unknown_property", "Color", 1))
+		self.assertIn("did you mean 'Color'", str(caught.exception))
+		game.close()
+
+	def test_refs_decode_to_the_same_instance(self):
+		game, _ = opened(lambda request: {"props": {"Parent": {"Ref": "Workspace"}}, "defaulted": []} if request["op"] == "get" else {})
+		part = Instance.new("Part")
+		self.assertIs(part.get("Parent"), game.Workspace)
+		game.close()
+
+
+class ValueTests(unittest.TestCase):
+	def close(self, a, b):
+		for x, y in zip(a, b):
+			self.assertAlmostEqual(x, y, places=6)
+
+	def test_look_at_points_the_look_vector_at_the_target(self):
+		frame = CFrame.lookAt(Vector3.new(8, 6, 10), Vector3.new(0, 1, 0))
+		look = (Vector3.new(0, 1, 0) - Vector3.new(8, 6, 10)).Unit
+		self.close(frame.LookVector, look)
+		self.assertAlmostEqual(frame.RightVector.Y, 0.0)
+		self.assertAlmostEqual(frame.UpVector.Dot(look), 0.0)
+
+	def test_angles_compose_x_then_y_then_z(self):
+		turn = CFrame.Angles(0, math.pi / 2, 0)
+		self.close(turn * Vector3.new(1, 0, 0), (0, 0, -1))
+		both = CFrame.Angles(math.pi / 2, math.pi / 2, 0)
+		self.close(both.GetComponents(), (CFrame.Angles(math.pi / 2, 0, 0) * CFrame.Angles(0, math.pi / 2, 0)).GetComponents())
+		self.close((turn * turn.Inverse()).GetComponents(), CFrame().GetComponents())
+
+	def test_json_forms(self):
+		self.assertEqual(CFrame.new(1, 2, 3)._json(), {"CFrame": {"position": [1.0, 2.0, 3.0], "orientation": [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]}})
+		self.assertEqual(Color3.fromHex("#ff8000").ToHex(), "ff8000")
+		self.assertEqual(r_object_scene.decode({"Color3uint8": [255, 0, 0]}, None), Color3.new(1, 0, 0))
+		self.assertEqual(r_object_scene.decode({"CFrame": CFrame.new(1, 2, 3)._json()["CFrame"]}, None), CFrame.new(1, 2, 3))
+
+
+@unittest.skipUnless(r_object_scene.find_r_object() and os.path.isfile(r_object_scene.find_r_object() or ""), "no r-object binary (set R_OBJECT_BIN)")
+class RObjectTests(unittest.TestCase):
+	def test_a_scene_draws_and_picks(self):
+		with tempfile.TemporaryDirectory() as folder, Scene.open(offline=True) as game:
+			Instance.new("Part", game.Workspace, Name="Floor", Size=Vector3.new(20, 1, 20), Color=Color3.fromRGB(90, 90, 90))
+			ball = Instance.new("Part", game.Workspace, Name="Ball", Shape=Enum.PartType.Ball, Size=Vector3.new(4, 4, 4), Position=Vector3.new(0, 2.5, 0))
+			game.camera.lookAt(Vector3.new(0, 4, 12), Vector3.new(0, 2.5, 0))
+			reply = game.render(os.path.join(folder, "a.png"), 96, 72, ids=True)
+			self.assertTrue(os.path.getsize(reply["file"]) > 0)
+			hit = game.pick(48, 36)
+			self.assertIs(hit.Instance, ball)
+			self.assertEqual(hit.Instance.Name, "Ball")
+			ball.Position = Vector3.new(30, 2.5, 0)
+			self.assertEqual(ball.get("Position"), Vector3.new(30, 2.5, 0))
+			with self.assertRaises(RObjectError) as caught:
+				ball.Colour = Color3.new(1, 0, 0)
+				game.flush()
+			self.assertEqual(caught.exception.hint, "Color")
+			saved = game.save(os.path.join(folder, "scene.rbxl"))
+			self.assertGreater(saved["bytes"], 0)
+
+
+if __name__ == "__main__":
+	unittest.main()

@@ -1,0 +1,111 @@
+// Tests for r-object-scene.mjs: the wire form against a fake r-object, then (when an r-object binary is found) a scene drawn for real.
+//
+//   node --test clients/node/test.mjs
+
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { existsSync, mkdtempSync, rmSync, statSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { CFrame, Color3, Enum, Instance, RObjectError, Scene, Vector3, findRObject } from "./r-object-scene.mjs";
+
+/** A transport that records requests and answers them from `answer(request) -> fields | RObjectError`. */
+function fakeRObject(answer = () => ({})) {
+	const sent = [];
+	let listener;
+	return {
+		sent,
+		ops: () => sent.map((request) => request.op),
+		send(line) {
+			const request = JSON.parse(line);
+			sent.push(request);
+			const fields = answer(request);
+			const reply = fields instanceof RObjectError ? { id: request.id, ok: false, error: { code: fields.code, message: fields.detail, hint: fields.hint, index: fields.index } } : { ...fields, id: request.id, ok: true };
+			queueMicrotask(() => listener(JSON.stringify(reply)));
+		},
+		onLine(callback) {
+			listener = callback;
+		},
+		async close() {},
+	};
+}
+
+test("writes are queued and sent as one batch before the next call", async () => {
+	const fake = fakeRObject();
+	const game = await Scene.open({ transport: fake });
+	const part = Instance.new("Part", game.Workspace, { Name: "Block", Size: Vector3.new(4, 1, 2), Color: Color3.fromRGB(255, 0, 0) });
+	part.Position = Vector3.new(0, 5, 0);
+	part.Material = Enum.Material.Neon;
+	assert.deepEqual(fake.ops(), ["hello", "new"]);
+	await game.render({ out: path.join(os.tmpdir(), "x.png"), width: 64, height: 48 });
+	assert.deepEqual(fake.ops(), ["hello", "new", "batch", "render"]);
+	const ops = JSON.parse(JSON.stringify(fake.sent[2].ops));
+	assert.deepEqual(ops[0], { op: "create", class: "Part", ref: part.$ref, parent: "Workspace", props: { Name: "Block", Size: { Vector3: [4, 1, 2] }, Color: { Color3: [1, 0, 0] } } });
+	assert.deepEqual(ops[1], { op: "set", ref: part.$ref, props: { Position: { Vector3: [0, 5, 0] } } });
+	assert.deepEqual(ops[2].props, { Material: "Enum.Material.Neon" });
+	await game.close();
+});
+
+test("values set or told read synchronously; others need get", async () => {
+	const fake = fakeRObject((request) => (request.op === "get" ? { props: { Transparency: { Float32: 0.25 }, Parent: { Ref: "Workspace" } }, defaulted: [] } : {}));
+	const game = await Scene.open({ transport: fake });
+	const part = Instance.new("Part", game.Workspace, { Name: "P" });
+	assert.equal(part.Name, "P");
+	assert.equal(part.Parent, game.Workspace);
+	assert.equal(game.Workspace.CurrentCamera.$ref, "Camera");
+	assert.throws(() => part.Transparency, /await inst.get\("Transparency"\)/);
+	assert.equal(await part.get("Transparency"), 0.25);
+	assert.equal(part.Transparency, 0.25);
+	assert.equal(await part.get("Parent"), game.Workspace);
+	await game.close();
+});
+
+test("errors name the failing write", async () => {
+	const fake = fakeRObject((request) => (request.op === "batch" ? new RObjectError("unknown_property", 'Part has no property "Colour"', { hint: "Color", index: 1 }) : {}));
+	const game = await Scene.open({ transport: fake });
+	const part = Instance.new("Part");
+	part.Colour = Color3.new(1, 0, 0);
+	await assert.rejects(game.flush(), (error) => error.code === "unknown_property" && error.hint === "Color" && error.index === 1);
+	await game.close();
+});
+
+test("CFrame helpers follow Roblox's conventions", () => {
+	const eye = Vector3.new(8, 6, 10);
+	const target = Vector3.new(0, 1, 0);
+	const frame = CFrame.lookAt(eye, target);
+	const look = target.sub(eye).Unit;
+	for (const [a, b] of [
+		[frame.LookVector.X, look.X],
+		[frame.LookVector.Y, look.Y],
+		[frame.LookVector.Z, look.Z],
+		[frame.RightVector.Y, 0],
+	])
+		assert.ok(Math.abs(a - b) < 1e-9);
+	const turned = CFrame.Angles(0, Math.PI / 2, 0).mul(Vector3.new(1, 0, 0));
+	assert.ok(Math.abs(turned.Z + 1) < 1e-9 && Math.abs(turned.X) < 1e-9);
+	assert.deepEqual(JSON.parse(JSON.stringify(CFrame.new(1, 2, 3))), { CFrame: { position: [1, 2, 3], orientation: [[1, 0, 0], [0, 1, 0], [0, 0, 1]] } });
+});
+
+const rObject = findRObject();
+test("a scene draws and picks", { skip: !existsSync(rObject) && "no r-object binary (set R_OBJECT_BIN)" }, async () => {
+	const folder = mkdtempSync(path.join(os.tmpdir(), "r-object-scene-node-"));
+	const game = await Scene.open({ offline: true });
+	try {
+		Instance.new("Part", game.Workspace, { Name: "Floor", Size: Vector3.new(20, 1, 20), Color: Color3.fromRGB(90, 90, 90) });
+		const ball = Instance.new("Part", game.Workspace, { Name: "Ball", Shape: Enum.PartType.Ball, Size: Vector3.new(4, 4, 4), Position: Vector3.new(0, 2.5, 0) });
+		game.camera.lookAt(Vector3.new(0, 4, 12), Vector3.new(0, 2.5, 0));
+		const reply = await game.render({ out: path.join(folder, "a.png"), width: 96, height: 72, ids: true });
+		assert.ok(statSync(reply.file).size > 0);
+		const hit = await game.pick(48, 36);
+		assert.equal(hit.Instance, ball);
+		ball.Position = Vector3.new(30, 2.5, 0);
+		assert.deepEqual((await ball.get("Position")).toArray(), [30, 2.5, 0]);
+		ball.Colour = Color3.new(1, 0, 0);
+		await assert.rejects(game.flush(), (error) => error.hint === "Color");
+		const saved = await game.save(path.join(folder, "scene.rbxl"));
+		assert.ok(saved.bytes > 0);
+	} finally {
+		await game.close();
+		rmSync(folder, { recursive: true, force: true });
+	}
+});

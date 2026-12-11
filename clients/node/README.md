@@ -1,0 +1,36 @@
+# r-object-scene.mjs (Node)
+
+Build a Roblox scene in code and draw it with r-object. This is a client for `r-object scene` ([docs/scene.md](../../docs/scene.md)).
+It is a single ES module with no dependencies (Node 18+).
+
+```js
+import { Scene, Instance, Vector3, Color3, Enum } from "./r-object-scene.mjs";
+
+const game = await Scene.open({ offline: true });
+const ball = Instance.new("Part", game.Workspace, { Shape: Enum.PartType.Ball, Size: Vector3.new(4, 4, 4), Color: Color3.fromRGB(0, 120, 255) });
+game.camera.lookAt(Vector3.new(0, 4, 12), Vector3.new(0, 0, 0));
+await game.render({ out: "ball.png", width: 800, height: 600 });
+ball.Position = Vector3.new(3, 0, 0);
+await game.render({ out: "moved.png", width: 800, height: 600 });
+const hit = await game.pick(400, 300); // { Instance, Position, Distance, Path, ClassName } or null
+await game.save("ball.rbxl");
+await game.close();
+```
+
+- `Scene.open({ rObject, offline, kind, lighting, materials })` starts `r-object scene`. The binary is the `rObject` argument, else `$R_OBJECT_BIN`,
+  else this checkout's `target/release/r-object`, else `r-object` on the PATH.
+- Instances are Proxies with Roblox's names:
+  - Writes (`inst.Prop = value`) are synchronous and queued.
+  - Reads are synchronous for what the client set or was told. Any other read throws an error that tells you to use
+    `await inst.get("Prop")`.
+  - Methods: `Destroy()`, `Clone()`, `FindFirstChild()`, `GetChildren()`, `GetDescendants()` and `SetAttribute()`.
+- `Vector3`, `Vector2`, `Color3`, `CFrame` (`new`, `lookAt`, `Angles`, `fromOrientation`, `mul`, `Inverse`), `UDim2`,
+  `Enum.X.Y` and `BrickColor.new(name)`.
+- Errors reject with `RObjectError` (`code`, `hint`, `ref`, `property`, `index`).
+
+Run:
+
+```
+node clients/node/example.mjs OUT_DIR   # a small scene, drawn twice, picked and saved
+node --test clients/node/test.mjs       # the tests (a real scene too when an r-object binary is found)
+```

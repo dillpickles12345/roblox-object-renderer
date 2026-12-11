@@ -1,0 +1,674 @@
+// Build and change a Roblox scene in code and render it with r-object (`r-object scene`, docs/scene.md). ESM, no dependencies.
+//
+// Instances are Proxies with Roblox's class and property names. Writes are synchronous and queued; the next awaited
+// call (render, pick, save, load, get, flush) sends them as one batch before itself, so many edits cost one round
+// trip. A property this client set or was told reads synchronously; any other throws, naming `await inst.get("X")`.
+//
+//   import { Scene, Instance, Vector3, Color3, CFrame } from "./r-object-scene.mjs";
+//   const game = await Scene.open({ offline: true });
+//   Instance.new("Part", game.Workspace, { Size: Vector3.new(4, 1, 2), Color: Color3.fromRGB(255, 0, 0) });
+//   game.Workspace.CurrentCamera.CFrame = CFrame.lookAt(Vector3.new(8, 6, 10), Vector3.new(0, 0, 0));
+//   await game.render({ out: "a.png", width: 800, height: 600 });
+//   await game.close();
+
+import { spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { createInterface } from "node:readline";
+
+export const PROTOCOL = 1;
+
+export class RObjectError extends Error {
+	constructor(code, message, { ref, property, hint, expected, index } = {}) {
+		super(`${code}: ${message}${hint ? ` (did you mean ${JSON.stringify(hint)}?)` : ""}`);
+		Object.assign(this, { code, detail: message, ref, property, hint, expected, index });
+	}
+	static of(error) {
+		return new RObjectError(error?.code ?? "internal", error?.message ?? String(error), error ?? {});
+	}
+}
+
+// ------------------------------------------------------------------------------------------------ value types
+
+export class Vector3 {
+	constructor(x = 0, y = 0, z = 0) {
+		this.X = +x;
+		this.Y = +y;
+		this.Z = +z;
+	}
+	static new(x, y, z) {
+		return new Vector3(x, y, z);
+	}
+	get Magnitude() {
+		return Math.hypot(this.X, this.Y, this.Z);
+	}
+	get Unit() {
+		const length = this.Magnitude;
+		return length ? this.mul(1 / length) : new Vector3();
+	}
+	add(o) {
+		return new Vector3(this.X + o.X, this.Y + o.Y, this.Z + o.Z);
+	}
+	sub(o) {
+		return new Vector3(this.X - o.X, this.Y - o.Y, this.Z - o.Z);
+	}
+	mul(o) {
+		return o instanceof Vector3 ? new Vector3(this.X * o.X, this.Y * o.Y, this.Z * o.Z) : new Vector3(this.X * o, this.Y * o, this.Z * o);
+	}
+	neg() {
+		return new Vector3(-this.X, -this.Y, -this.Z);
+	}
+	Dot(o) {
+		return this.X * o.X + this.Y * o.Y + this.Z * o.Z;
+	}
+	Cross(o) {
+		return new Vector3(this.Y * o.Z - this.Z * o.Y, this.Z * o.X - this.X * o.Z, this.X * o.Y - this.Y * o.X);
+	}
+	lerp(goal, alpha) {
+		return this.add(goal.sub(this).mul(alpha));
+	}
+	Lerp(goal, alpha) {
+		return this.lerp(goal, alpha);
+	}
+	toArray() {
+		return [this.X, this.Y, this.Z];
+	}
+	toJSON() {
+		return { Vector3: this.toArray() };
+	}
+	toString() {
+		return `Vector3(${this.X}, ${this.Y}, ${this.Z})`;
+	}
+}
+
+export class Vector2 {
+	constructor(x = 0, y = 0) {
+		this.X = +x;
+		this.Y = +y;
+	}
+	static new(x, y) {
+		return new Vector2(x, y);
+	}
+	add(o) {
+		return new Vector2(this.X + o.X, this.Y + o.Y);
+	}
+	sub(o) {
+		return new Vector2(this.X - o.X, this.Y - o.Y);
+	}
+	mul(k) {
+		return new Vector2(this.X * k, this.Y * k);
+	}
+	lerp(goal, alpha) {
+		return this.add(goal.sub(this).mul(alpha));
+	}
+	toJSON() {
+		return { Vector2: [this.X, this.Y] };
+	}
+}
+
+export class Color3 {
+	constructor(r = 0, g = 0, b = 0) {
+		this.R = +r;
+		this.G = +g;
+		this.B = +b;
+	}
+	static new(r, g, b) {
+		return new Color3(r, g, b);
+	}
+	static fromRGB(r, g, b) {
+		return new Color3(r / 255, g / 255, b / 255);
+	}
+	static fromHex(text) {
+		const hex = text.replace(/^#/, "");
+		return Color3.fromRGB(parseInt(hex.slice(0, 2), 16), parseInt(hex.slice(2, 4), 16), parseInt(hex.slice(4, 6), 16));
+	}
+	ToHex() {
+		return [this.R, this.G, this.B].map((c) => Math.max(0, Math.min(255, Math.round(c * 255))).toString(16).padStart(2, "0")).join("");
+	}
+	lerp(goal, alpha) {
+		return new Color3(this.R + (goal.R - this.R) * alpha, this.G + (goal.G - this.G) * alpha, this.B + (goal.B - this.B) * alpha);
+	}
+	Lerp(goal, alpha) {
+		return this.lerp(goal, alpha);
+	}
+	toJSON() {
+		return { Color3: [this.R, this.G, this.B] };
+	}
+}
+
+const IDENTITY = [
+	[1, 0, 0],
+	[0, 1, 0],
+	[0, 0, 1],
+];
+
+/** A position and a rotation; `rows` are the rotation matrix's rows (R00 R01 R02, ...), as Roblox lists them. */
+export class CFrame {
+	constructor(position = new Vector3(), rows = IDENTITY) {
+		this.Position = position;
+		this.rows = rows.map((row) => row.slice());
+	}
+	/** CFrame.new(), (Vector3), (x, y, z), (x, y, z, R00 .. R22) or (eye, target). */
+	static new(...args) {
+		if (args.length === 0) return new CFrame();
+		if (args.length === 1 && args[0] instanceof Vector3) return new CFrame(args[0]);
+		if (args.length === 2 && args[0] instanceof Vector3) return CFrame.lookAt(args[0], args[1]);
+		if (args.length === 3) return new CFrame(new Vector3(...args));
+		if (args.length === 12) {
+			const r = args.slice(3).map(Number);
+			return new CFrame(new Vector3(args[0], args[1], args[2]), [r.slice(0, 3), r.slice(3, 6), r.slice(6, 9)]);
+		}
+		throw new TypeError("CFrame.new takes (), (Vector3), (x, y, z), 12 numbers or (eye, target)");
+	}
+	static fromMatrix(position, right, up, back = right.Cross(up).Unit) {
+		return new CFrame(position, [
+			[right.X, up.X, back.X],
+			[right.Y, up.Y, back.Y],
+			[right.Z, up.Z, back.Z],
+		]);
+	}
+	/** At `eye` looking at `target`, as Roblox's CFrame.lookAt places it (right = look x up, up = right x look). */
+	static lookAt(eye, target, up = new Vector3(0, 1, 0)) {
+		const look = target.sub(eye).Unit;
+		let right = look.Cross(up);
+		if (right.Magnitude < 1e-6) right = look.Cross(new Vector3(1, 0, 0));
+		right = right.Unit;
+		return CFrame.fromMatrix(eye, right, right.Cross(look), look.neg());
+	}
+	/** Radians about X, then Y, then Z (Roblox's CFrame.Angles): Rx * Ry * Rz. */
+	static Angles(rx, ry, rz) {
+		return rotX(rx).mul(rotY(ry)).mul(rotZ(rz));
+	}
+	/** Radians, Y then X then Z (fromOrientation, fromEulerAnglesYXZ): Ry * Rx * Rz. */
+	static fromOrientation(rx, ry, rz) {
+		return rotY(ry).mul(rotX(rx)).mul(rotZ(rz));
+	}
+	rotate(v) {
+		const r = this.rows;
+		return new Vector3(r[0][0] * v.X + r[0][1] * v.Y + r[0][2] * v.Z, r[1][0] * v.X + r[1][1] * v.Y + r[1][2] * v.Z, r[2][0] * v.X + r[2][1] * v.Y + r[2][2] * v.Z);
+	}
+	/** A CFrame composed after this one, or a point taken from this one's space to the world. */
+	mul(other) {
+		if (other instanceof Vector3) return this.Position.add(this.rotate(other));
+		const a = this.rows;
+		const b = other.rows;
+		const rows = [0, 1, 2].map((i) => [0, 1, 2].map((j) => a[i][0] * b[0][j] + a[i][1] * b[1][j] + a[i][2] * b[2][j]));
+		return new CFrame(this.Position.add(this.rotate(other.Position)), rows);
+	}
+	add(offset) {
+		return new CFrame(this.Position.add(offset), this.rows);
+	}
+	sub(offset) {
+		return new CFrame(this.Position.sub(offset), this.rows);
+	}
+	lerp(goal, alpha) {
+		// position lerped, rotation taken from the nearer end (a slerp is out of scope here)
+		return new CFrame(this.Position.lerp(goal.Position, alpha), alpha < 0.5 ? this.rows : goal.rows);
+	}
+	Inverse() {
+		const t = [0, 1, 2].map((i) => [0, 1, 2].map((j) => this.rows[j][i]));
+		return new CFrame(new CFrame(new Vector3(), t).rotate(this.Position).neg(), t);
+	}
+	column(index) {
+		return new Vector3(this.rows[0][index], this.rows[1][index], this.rows[2][index]);
+	}
+	get RightVector() {
+		return this.column(0);
+	}
+	get UpVector() {
+		return this.column(1);
+	}
+	get LookVector() {
+		return this.column(2).neg();
+	}
+	GetComponents() {
+		return [...this.Position.toArray(), ...this.rows[0], ...this.rows[1], ...this.rows[2]];
+	}
+	toJSON() {
+		return { CFrame: { position: this.Position.toArray(), orientation: this.rows } };
+	}
+}
+
+function rotX(a) {
+	const [c, s] = [Math.cos(a), Math.sin(a)];
+	return new CFrame(new Vector3(), [
+		[1, 0, 0],
+		[0, c, -s],
+		[0, s, c],
+	]);
+}
+function rotY(a) {
+	const [c, s] = [Math.cos(a), Math.sin(a)];
+	return new CFrame(new Vector3(), [
+		[c, 0, s],
+		[0, 1, 0],
+		[-s, 0, c],
+	]);
+}
+function rotZ(a) {
+	const [c, s] = [Math.cos(a), Math.sin(a)];
+	return new CFrame(new Vector3(), [
+		[c, -s, 0],
+		[s, c, 0],
+		[0, 0, 1],
+	]);
+}
+
+export class UDim2 {
+	constructor(xs = 0, xo = 0, ys = 0, yo = 0) {
+		Object.assign(this, { xs: +xs, xo: Math.round(xo), ys: +ys, yo: Math.round(yo) });
+	}
+	static new(xs, xo, ys, yo) {
+		return new UDim2(xs, xo, ys, yo);
+	}
+	static fromScale(xs, ys) {
+		return new UDim2(xs, 0, ys, 0);
+	}
+	static fromOffset(xo, yo) {
+		return new UDim2(0, xo, 0, yo);
+	}
+	toJSON() {
+		return {
+			UDim2: [
+				[this.xs, this.xo],
+				[this.ys, this.yo],
+			],
+		};
+	}
+}
+
+/** An enum item by name (`Enum.Material.Neon`); r-object looks its number up in its reflection database. */
+export class EnumItem {
+	constructor(enumType, name, value) {
+		Object.assign(this, { EnumType: enumType, Name: name, Value: value });
+	}
+	toJSON() {
+		return this.Name ? `Enum.${this.EnumType}.${this.Name}` : { Enum: this.Value };
+	}
+	toString() {
+		return `Enum.${this.EnumType}.${this.Name}`;
+	}
+}
+
+export const Enum = new Proxy({}, { get: (_, type) => (typeof type === "string" ? new Proxy({}, { get: (_, item) => (typeof item === "string" ? new EnumItem(type, item) : undefined) }) : undefined) });
+
+/** A BrickColor by name; on a part it sets the Color it names. */
+export class BrickColor {
+	constructor(name) {
+		this.Name = name;
+	}
+	static new(name) {
+		return new BrickColor(name);
+	}
+	toJSON() {
+		return this.Name;
+	}
+}
+
+/** The protocol's tagged JSON as JS values. */
+export function decode(value, scene) {
+	if (value === null || typeof value !== "object" || Array.isArray(value)) return value;
+	const keys = Object.keys(value);
+	if (keys.length !== 1) return value;
+	const tag = keys[0];
+	const inner = value[tag];
+	switch (tag) {
+		case "Vector3":
+			return new Vector3(...inner);
+		case "Vector2":
+			return new Vector2(...inner);
+		case "Color3":
+			return new Color3(...inner);
+		case "Color3uint8":
+			return Color3.fromRGB(...inner);
+		case "CFrame":
+		case "OptionalCFrame":
+			return inner && new CFrame(new Vector3(...inner.position), inner.orientation);
+		case "UDim2":
+			return new UDim2(inner[0][0], inner[0][1], inner[1][0], inner[1][1]);
+		case "Ref":
+			return inner === null ? null : scene.instance(inner);
+		case "String":
+		case "Bool":
+		case "Float32":
+		case "Float64":
+		case "Int32":
+		case "Int64":
+		case "Content":
+		case "ContentId":
+		case "BrickColor":
+		case "Enum":
+			return inner;
+		default:
+			return value;
+	}
+}
+
+// ------------------------------------------------------------------------------------------------ transport
+
+/** The r-object binary: $R_OBJECT_BIN, else this checkout's target/release build, else `r-object` on the PATH. */
+export function findRObject() {
+	if (process.env.R_OBJECT_BIN) return process.env.R_OBJECT_BIN;
+	const exe = process.platform === "win32" ? "r-object.exe" : "r-object";
+	const built = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "target", "release", exe);
+	return existsSync(built) ? built : "r-object";
+}
+
+/** `r-object scene` as a child process. A Transport is { send(line), onLine(callback), onClose(callback), close(), tail() }. */
+export class StdioTransport {
+	constructor({ rObject = findRObject(), offline = true, stateDir, args = [], env } = {}) {
+		const argv = ["scene", ...(offline ? ["--offline"] : []), ...(stateDir ? ["--state-dir", stateDir] : []), ...args];
+		this.child = spawn(rObject, argv, { stdio: ["pipe", "pipe", "pipe"], windowsHide: true, env: env ?? process.env });
+		this.stderr = [];
+		// stderr read as it comes (the last lines kept for errors), so a chatty r-object never blocks
+		createInterface({ input: this.child.stderr }).on("line", (line) => {
+			this.stderr.push(line);
+			if (this.stderr.length > 200) this.stderr.shift();
+		});
+		this.exited = new Promise((resolve) => this.child.on("close", resolve));
+		this.child.on("error", (error) => this.stderr.push(String(error)));
+	}
+	send(line) {
+		this.child.stdin.write(line + "\n");
+	}
+	onLine(callback) {
+		createInterface({ input: this.child.stdout }).on("line", callback);
+	}
+	onClose(callback) {
+		this.child.on("close", callback);
+	}
+	tail() {
+		return this.stderr.join("\n");
+	}
+	async close() {
+		this.child.stdin.end();
+		await this.exited;
+	}
+}
+
+// ------------------------------------------------------------------------------------------------ scene
+
+let current = null;
+
+export class Scene {
+	constructor(transport, name = "main") {
+		this.transport = transport;
+		this.name = name;
+		this.nextId = 0;
+		this.nextRef = 0;
+		this.queue = [];
+		this.waiting = new Map();
+		this.instances = new Map();
+		this.warnings = [];
+		this.closed = false;
+		transport.onLine((line) => this.#receive(line));
+		transport.onClose?.(() => {
+			this.closed = true;
+			for (const [, { reject }] of this.waiting) reject(new RObjectError("io", "r-object closed its output\n" + (transport.tail?.() ?? "")));
+			this.waiting.clear();
+		});
+		current = this;
+	}
+
+	/** Starts `r-object scene` and makes a new scene in it; `transport` replaces the child process (tests). */
+	static async open({ rObject, offline = true, kind = "place", lighting = "default", materials = "2022", stateDir, transport } = {}) {
+		const scene = new Scene(transport ?? new StdioTransport({ rObject, offline, stateDir }));
+		const hello = await scene.call({ op: "hello", protocol: PROTOCOL });
+		scene.adapter = hello.adapter;
+		await scene.call({ op: "new", kind, lighting, materials });
+		if (kind === "place") scene.Workspace.$props.CurrentCamera = scene.instance("Camera", "Camera");
+		return scene;
+	}
+
+	#receive(line) {
+		if (!line.trim()) return;
+		let message;
+		try {
+			message = JSON.parse(line);
+		} catch {
+			return;
+		}
+		if ("event" in message && !("id" in message)) {
+			if (message.event === "warning") this.warnings.push(message.message);
+			return;
+		}
+		const pending = this.waiting.get(message.id);
+		if (!pending) return;
+		this.waiting.delete(message.id);
+		if (message.ok) pending.resolve(message);
+		else pending.reject(typeof message.error === "object" ? RObjectError.of(message.error) : new RObjectError("internal", String(message.error)));
+	}
+
+	#send(request) {
+		if (this.closed) throw new RObjectError("io", "r-object is gone\n" + (this.transport.tail?.() ?? ""));
+		const id = ++this.nextId;
+		const message = { ...request, id };
+		if (this.name !== "main" && !message.scene) message.scene = this.name;
+		const reply = new Promise((resolve, reject) => this.waiting.set(id, { resolve, reject }));
+		// (a write's rejection is awaited by `call`; keep an unawaited one from being reported as unhandled)
+		reply.catch(() => {});
+		this.transport.send(JSON.stringify(message));
+		return reply;
+	}
+
+	#sendQueue() {
+		if (!this.queue.length) return null;
+		const ops = this.queue;
+		this.queue = [];
+		return this.#send({ op: "batch", ops });
+	}
+
+	enqueue(op) {
+		this.queue.push(op);
+	}
+
+	/** Sends the queued writes and `request` together; an error in the writes throws first. */
+	async call(request) {
+		const writes = this.#sendQueue();
+		const reply = this.#send(request);
+		if (writes) await writes;
+		return reply;
+	}
+
+	/** Sends the queued writes and waits for them. */
+	async flush() {
+		const writes = this.#sendQueue();
+		if (writes) await writes;
+	}
+
+	newRef() {
+		return `i${++this.nextRef}`;
+	}
+
+	instance(ref, className) {
+		let instance = this.instances.get(ref);
+		if (!instance) {
+			instance = makeInstance(this, ref, className);
+			this.instances.set(ref, instance);
+		}
+		return instance;
+	}
+
+	get game() {
+		return this.instance("game", "DataModel");
+	}
+	get Workspace() {
+		return this.instance("Workspace", "Workspace");
+	}
+	get Lighting() {
+		return this.instance("Lighting", "Lighting");
+	}
+	get MaterialService() {
+		return this.instance("MaterialService", "MaterialService");
+	}
+	GetService(name) {
+		return this.instance(name, name);
+	}
+	/** three.js-style handle on the Workspace's CurrentCamera. */
+	get camera() {
+		const scene = this;
+		return {
+			lookAt(eye, target) {
+				scene.Workspace.CurrentCamera.CFrame = CFrame.lookAt(eye, target);
+			},
+			set fov(degrees) {
+				scene.Workspace.CurrentCamera.FieldOfView = degrees;
+			},
+		};
+	}
+	/** three.js's scene.add: puts `instance` in the Workspace (or `parent`). */
+	add(instance, parent = this.Workspace) {
+		instance.Parent = parent;
+		return instance;
+	}
+
+	/** Draws the scene: { out, width, height, ids, camera (a CameraSpec or a Camera instance), exact, stream, base64 }. */
+	async render({ out, width = 800, height = 600, ids = false, camera, exact = false, stream, msaa, base64 = false, ...view } = {}) {
+		const request = { op: "render", view: { ...view, width, height, ...(ids ? { ids: true } : {}), ...(msaa ? { msaa } : {}) }, exact };
+		if (stream) request.stream = stream;
+		if (camera?.$ref) request.camera = { instance: camera.$ref };
+		else if (camera) request.camera = camera;
+		if (base64) request.out = { base64: true };
+		else if (out) request.out = { file: path.resolve(out) };
+		const reply = await this.call(request);
+		if (base64) reply.png = Buffer.from(reply.data, "base64");
+		return reply;
+	}
+
+	/** What is drawn at pixel (x, y) of the last frame: { Instance, Position, Distance, Path, ClassName }, or null. */
+	async pick(x, y, { stream } = {}) {
+		const { hits } = await this.call({ op: "pick", points: [[x, y]], ...(stream ? { stream } : {}) });
+		const hit = hits[0];
+		if (!hit) return null;
+		const instance = hit.ref ? this.instance(hit.ref, hit.class) : null;
+		if (instance && hit.name != null && !("Name" in instance.$props)) instance.$props.Name = hit.name;
+		return { Instance: instance, Position: hit.position ? new Vector3(...hit.position) : null, Distance: hit.distance, Path: hit.path, ClassName: hit.class };
+	}
+
+	/** Saves the scene (or `instances`) as .rbxm, .rbxmx, .rbxl or .rbxlx. */
+	async save(file, instances, format) {
+		return this.call({ op: "save", path: path.resolve(file), ...(instances ? { refs: instances.map((i) => i.$ref) } : {}), ...(format ? { format } : {}) });
+	}
+
+	/** Puts a model or place file in under `parent` (default the Workspace), or with mode "replace" in place of the scene. */
+	async load(file, { parent, mode = "add" } = {}) {
+		if (mode === "replace") this.instances.clear();
+		const { refs } = await this.call({ op: "load", path: path.resolve(file), mode, ...(parent ? { parent: parent.$ref } : {}) });
+		return refs.map((ref) => this.instance(ref));
+	}
+
+	async find(dotted) {
+		const { refs } = await this.call({ op: "find", path: dotted });
+		return refs.length ? this.instance(refs[0]) : null;
+	}
+	describe(className) {
+		return this.call({ op: "describe", class: className });
+	}
+	stats() {
+		return this.call({ op: "stats" });
+	}
+
+	/** Sends what is queued and ends the process. */
+	async close() {
+		try {
+			if (!this.closed) await this.flush();
+		} finally {
+			await this.transport.close();
+			if (current === this) current = null;
+		}
+	}
+}
+
+const METHODS = new Set(["get", "Destroy", "Clone", "FindFirstChild", "FindFirstChildOfClass", "GetChildren", "GetDescendants", "SetAttribute"]);
+
+function makeInstance(scene, ref, className) {
+	const state = { scene, ref, className, props: {} };
+	const methods = {
+		/** A property read from r-object (the queued writes sent first). */
+		async get(name) {
+			const reply = await scene.call({ op: "get", ref, props: [name] });
+			const value = decode(reply.props[name], scene);
+			state.props[name] = value;
+			return value;
+		},
+		SetAttribute(name, value) {
+			scene.enqueue({ op: "set", ref, attributes: { [name]: value ?? null } });
+		},
+		Destroy() {
+			scene.enqueue({ op: "destroy", ref });
+			scene.instances.delete(ref);
+		},
+		Clone(parent) {
+			const copyRef = scene.newRef();
+			const copy = scene.instance(copyRef, state.className);
+			for (const [name, value] of Object.entries(state.props)) if (name !== "Parent") copy.$props[name] = value;
+			if (parent) copy.$props.Parent = parent;
+			else if ("Parent" in state.props) copy.$props.Parent = state.props.Parent;
+			scene.enqueue({ op: "clone", ref, as: copyRef, ...(parent ? { parent: parent.$ref } : {}) });
+			return copy;
+		},
+		async FindFirstChild(name, recursive = false) {
+			const { refs } = await scene.call({ op: "find", under: ref, name, recursive });
+			return refs.length ? scene.instance(refs[0]) : null;
+		},
+		async FindFirstChildOfClass(cls) {
+			const { refs } = await scene.call({ op: "find", under: ref, class: cls });
+			return refs.length ? scene.instance(refs[0]) : null;
+		},
+		async GetChildren() {
+			const { nodes } = await scene.call({ op: "tree", ref, depth: 1 });
+			return nodes.map((node) => {
+				const child = scene.instance(node.ref, node.class);
+				if (!("Name" in child.$props)) child.$props.Name = node.name;
+				return child;
+			});
+		},
+		async GetDescendants() {
+			const { refs } = await scene.call({ op: "find", under: ref, recursive: true });
+			return refs.map((r) => scene.instance(r));
+		},
+	};
+	return new Proxy(state, {
+		get(target, name) {
+			if (typeof name !== "string") return undefined;
+			if (name === "$ref") return ref;
+			if (name === "$props") return target.props;
+			if (name === "$scene") return scene;
+			if (name === "ClassName" && target.className) return target.className;
+			if (name === "toJSON") return () => ({ Ref: ref });
+			if (name === "then") return undefined; // not a thenable
+			if (METHODS.has(name)) return methods[name];
+			if (name in target.props) return target.props[name];
+			throw new RObjectError("bad_request", `${target.className ?? "instance"} ${ref}: ${name} has not been read; use \`await inst.get(${JSON.stringify(name)})\``);
+		},
+		set(target, name, value) {
+			target.props[name] = value;
+			if (["Position", "Orientation", "Rotation"].includes(name)) delete target.props.CFrame;
+			if (name === "CFrame") {
+				delete target.props.Position;
+				delete target.props.Orientation;
+			}
+			scene.enqueue({ op: "set", ref, props: { [name]: value ?? null } });
+			return true;
+		},
+		has(target, name) {
+			return name in target.props;
+		},
+	});
+}
+
+export const Instance = {
+	/** Instance.new("Part", parent, { Name: "Ball" }): made in `parent`'s scene (or the latest opened); without a
+	 * parent, in the Workspace. */
+	new(className, parent, props = {}) {
+		const scene = parent?.$scene ?? current;
+		if (!scene) throw new RObjectError("bad_request", "no scene: open one with Scene.open() first");
+		const ref = scene.newRef();
+		const instance = scene.instance(ref, className);
+		Object.assign(instance.$props, { Name: className, ...props });
+		if (parent) instance.$props.Parent = parent;
+		scene.enqueue({ op: "create", class: className, ref, ...(parent ? { parent: parent.$ref } : {}), ...(Object.keys(props).length ? { props } : {}) });
+		return instance;
+	},
+};
