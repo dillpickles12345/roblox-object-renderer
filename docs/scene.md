@@ -414,6 +414,83 @@ Blender and other engines read. `load` of a `.gltf` or `.glb` path (or of the by
 {"id": 2, "op": "load", "path": "models/robot.glb", "parent": "Workspace", "scale": 0.28}
 ```
 
+## Live view and orbit controls
+
+r-object has no window of its own, so the clients use the browser as one. `game.view()` serves a page on 127.0.0.1 that
+shows the scene as it is now and lets you turn the camera with the mouse, as three.js's OrbitControls do. Nothing is
+added to r-object: the page's frames are ordinary `render` and `pick` requests, and both clients do it with their standard
+library alone.
+
+```python
+import time
+from r_object_scene import Scene, Instance, Vector3, TweenInfo, Enum
+
+with Scene.open(offline=True) as game:
+	ball = Instance.new("Part", game.Workspace, Shape=Enum.PartType.Ball, Position=Vector3.new(0, 1, 0))
+	viewer = game.view()          # opens http://127.0.0.1:<port>/ in the default browser
+	game.tween(ball, TweenInfo.new(1, Enum.EasingStyle.Bounce, Enum.EasingDirection.Out, -1, True), {"Position": Vector3.new(0, 6, 0)}).Play()
+	while True:
+		game.step(1 / 30)         # each step draws a new frame in the page
+		time.sleep(1 / 30)
+```
+
+```js
+const viewer = await game.view({ port: 0, open: true }); // Node: keeps the process running until closed
+```
+
+`python -I clients/python/examples/live_view.py` opens one with a small animated scene.
+
+- **The page.** Drag orbits about the target, right-, middle- or shift-drag pans, the wheel zooms, a double-click picks
+  (the part's name, class, ref and path in the bottom left corner), and R goes back to the first view. The top left
+  corner shows the frame's size, its time (the whole round trip, and r-object's `stats.ms.total` in brackets), the frames a
+  second and, once stepped, the scene's clock. The page is one file with its script inline; it loads nothing else.
+- **Frames.** Each is a `render` on a stream of the viewer's own (`view1`, ..) with the controls' lookAt camera and
+  `out: {"base64": true}`, sent to the page as a Server-Sent Event (`GET /events`). The CurrentCamera, the main stream
+  and its recordings are never touched, so a program can record or render its own frames while the view is open. A
+  frame is drawn when the page moves the camera and after every call that changes the scene: queued writes (set,
+  create, destroy, clone), tween, step, animate, load and the rest. Reads (get, find, render, pick, save, ..) draw
+  nothing. Frames are drawn one at a time, at most `max_fps` (60) a second, so a fast drag or a fast loop sends the
+  newest state rather than a backlog.
+- **Size.** The frame follows the browser window's size (at most 4096 a side) unless `width` and `height` are given.
+- **First view.** Without `controls`, the viewer looks as the CurrentCamera looks (or, without a usable one, from the
+  default orbit that frames the scene) and orbits about what is under the frame's centre: the first `render` gives the
+  camera's CFrame and a `pick` at the centre gives the target's distance (nothing there: where the view meets the
+  ground, Y = 0).
+- **Threads and order.** One caller is on the wire at a time. In Python the viewer draws from threads of its own and
+  the client's calls take turns with it (a fair lock); in Node the frames are awaited one at a time. The program's
+  queued writes go with the next frame, after a short pause while it is still writing (30 ms, at most 0.2 s), so a loop
+  building many instances still sends one batch. If those writes fail, the error is raised at the program's next call,
+  not in the viewer.
+- **Requests.** `GET /` (the page), `GET /events`, `GET /frame.png` (the newest frame), `GET /state` (its numbers);
+  `POST /input` with `{"events": [{"type": "rotate" | "pan", "dx", "dy"}, {"type": "zoom", "factor"}, {"type":
+  "resize", "width", "height"}, {"type": "reset"}]}` (pixels; a zoom factor over 1 comes closer) and `POST /pick` with
+  `{"x", "y"}` in frame pixels, which answers `{"hit": {ref, name, class, path, position, distance} | null}`. The
+  server listens on 127.0.0.1 only and answers only requests whose Host is `127.0.0.1` or `localhost`.
+- **From the program.** `viewer.url`; `viewer.frame` (the newest: `gen`, `png` as base64, `ms`, `r_object_ms`, `fps`,
+  `width`, `height`, `time`, `camera`, `error`); `viewer.wait_frame(after)` / `await viewer.waitFrame(after)`;
+  `viewer.look_at(eye, target)` / `lookAt`; `viewer.controls`; `viewer.close()` (the scene's `close` closes it too).
+  Python's `viewer.wait()` blocks until Ctrl+C, for a script that builds a scene and then only shows it.
+
+`OrbitControls` is the camera math alone, usable without a viewer (`game.render(camera=controls.camera())`):
+
+| Python / Node | |
+| --- | --- |
+| `OrbitControls(eye, target, fov=70, ..)` / `new OrbitControls({ eye, target, fov, .. })` | the eye circles `target`, Y up |
+| `rotate(dx, dy)` | turns as a drag by these angles (radians) does in three.js: `dx` right takes the eye the other way round (azimuth - dx), `dy` down raises it (polar - dy) |
+| `drag(dx, dy)` | `rotate` for a drag in pixels: the viewport's `height` is a full turn |
+| `pan(dx, dy)` | slides eye and target so the target's point follows a drag of that many pixels |
+| `zoom(factor)` | divides the distance by `factor` |
+| `update()` | applies what is gathered; returns whether the camera moved |
+| `camera()` | `{"mode": "lookAt", "eye", "target", "fov"}`, a render camera |
+| `set(eye, target)`, `apply(game)`, `from_cframe` / `fromCFrame` | place it; aim the CurrentCamera as it looks; start from a camera CFrame |
+
+The angles are three.js's: `azimuth` about Y (0 on +Z, pi/2 on +X), `polar` down from +Y. The limits are three.js's
+too: `min_distance` / `max_distance`, `min_polar_angle` / `max_polar_angle` (the polar angle also stays a millionth
+of a radian off straight up and down), `min_azimuth_angle` / `max_azimuth_angle` (wrapped as three.js wraps them);
+`rotate_speed`, `pan_speed`, `zoom_speed` (camelCase in Node). With `enable_damping`, `rotate` and `pan` only gather
+movement and each `update()` applies `damping_factor` (0.05) of what is left, so the view glides to a stop (call it once
+a frame while `moving`; the viewer does); a zoom is applied whole at the next update, as in three.js.
+
 ## Environment switches
 
 - `R_OBJECT_SCENE_KEPT=0`: every frame re-extracts the scene from scratch (the walk is not kept between frames).
@@ -478,3 +555,13 @@ Blender and other engines read. `load` of a `.gltf` or `.glb` path (or of the by
   line that is not JSON gets the scene protocol's reply.
 - Clients: `python -I clients/python/test_r_object_scene.py` and `node --test clients/node/test.mjs` (the wire form against
   a fake r-object, then a real scene if an r-object binary is found).
+  - OrbitControls: a quarter turn takes the eye from +Z to -X, a drag down raises it, a drag the viewport's height
+    long is a full turn; polar, azimuth and distance limits; zoom and pan by the pixel; damping glides to the same
+    place; controls from a camera CFrame.
+  - The viewer against the fake: the first frame aimed from the CurrentCamera's view and a pick at its centre; a drag
+    and a zoom over `POST /input` draw a frame from the new camera; a set draws one with its batch sent first, a read
+    draws none; a write failing in a frame raised at the next call; pick, the page (no external script), the frame,
+    the state, the events, and a foreign Host refused; a fixed size kept and a following one resized. Node also checks
+    that both clients serve the same page.
+  - The viewer against r-object: the frame aimed at the ball under the centre, a drag changing the camera and the pixels,
+    a pick of the ball, and a move of the ball redrawing the frame by itself.

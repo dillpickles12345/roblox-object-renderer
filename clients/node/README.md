@@ -59,6 +59,14 @@ await game.close();
   `await game.load("robot.glb")` (or `.gltf`) puts it in as a Model of MeshParts. Both take `{ scale }`, metres a stud
   (default 0.28, Roblox's): `game.save(file, null, null, { scale: 1 })`. Draco- or meshopt-compressed files are
   refused; skins and animations are left out (the reply's `warnings`). See [docs/scene.md](../../docs/scene.md#gltf).
+- Live view in the browser: `const viewer = await game.view({ port: 0, open: true })` serves a page on 127.0.0.1
+  (`viewer.url`) that shows the scene as it is now. Drag orbits, right- or shift-drag pans, the wheel zooms, a
+  double-click picks; every set, create, tween or step draws a new frame, with frame time and fps in the corner. It
+  draws on a stream of its own and never moves the CurrentCamera. It keeps Node running until `await viewer.close()`
+  or `await game.close()`. node:http only. See [docs/scene.md](../../docs/scene.md#live-view-and-orbit-controls).
+- `new OrbitControls({ eye, target })`: three.js's orbit math alone. `rotate(dx, dy)` (radians), `drag(dx, dy)` and
+  `pan(dx, dy)` (pixels), `zoom(factor)`, limits and damping as three.js has them; `camera()` is a render camera:
+  `game.render({ camera: controls.camera() })`.
 - Errors reject with `RObjectError` (`code`, `hint`, `ref`, `property`, `index`). A write holding `NaN` or an infinity throws
   `bad_value` at once (JSON has no form for them), and a reply that names no waiting request fails the oldest one.
 

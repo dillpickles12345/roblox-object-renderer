@@ -52,6 +52,15 @@ with Scene.open(offline=True) as game:
   `game.load("robot.glb")` (or `.gltf`) puts it in as a Model of MeshParts. Both take `scale`, metres a stud (default
   0.28, Roblox's). Draco- or meshopt-compressed files are refused; skins and animations are left out (the reply's
   `warnings`). See [docs/scene.md](../../docs/scene.md#gltf).
+- Live view in the browser: `viewer = game.view()` serves a page on 127.0.0.1 (`viewer.url`, opened unless
+  `open_browser=False`) that shows the scene as it is now. Drag orbits, right- or shift-drag pans, the wheel zooms, a
+  double-click picks; every set, create, tween or step draws a new frame, with frame time and fps in the corner. It
+  draws on a stream of its own and never moves the CurrentCamera; `viewer.close()` or the scene's close stops it, and
+  `viewer.wait()` blocks until Ctrl+C. Standard library only (http.server, threads); the client's calls are safe
+  from several threads. See [docs/scene.md](../../docs/scene.md#live-view-and-orbit-controls).
+- `OrbitControls(eye=.., target=..)`: three.js's orbit math alone. `rotate(dx, dy)` (radians), `drag(dx, dy)` and
+  `pan(dx, dy)` (pixels), `zoom(factor)`, limits and damping as three.js has them; `camera()` is a render camera:
+  `game.render("a.png", camera=controls.camera())`.
 - Writes are queued and sent as one batch before the next call that needs an answer. `game.flush()` sends them now.
 - Errors raise `RObjectError` with `code`, `message`, `hint` (nearest valid name), `ref`, `property` and `index`. A write holding
   `nan` or an infinity raises `bad_value` at once (JSON has no form for them), and a reply that names no waiting request
@@ -63,5 +72,6 @@ Run:
 python -I clients/python/example.py OUT_DIR   # a small scene, drawn twice, picked and saved
 python -I clients/python/examples/orbit_video.py OUT_DIR   # a camera circling a small scene, as an MP4
 python -I clients/python/examples/tween_video.py OUT_DIR   # a tweened bouncing ball and a waving arm, as an MP4
+python -I clients/python/examples/live_view.py   # a small animated scene in the browser, to orbit with the mouse
 python -I clients/python/test_r_object_scene.py    # the tests (a real scene too when an r-object binary is found)
 ```
