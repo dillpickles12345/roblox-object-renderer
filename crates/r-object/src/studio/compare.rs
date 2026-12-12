@@ -369,6 +369,9 @@ pub struct CaptureSession<'a> {
 	/// The capture place's material generation (its `RObjectMaterials` attribute): r-object's side of a
 	/// comparison draws the same one.
 	pub materials_2022: bool,
+	/// The capture Studio's DPI scale (its window's DPI / 96), the scale it draws GUIs at: r-object's side of a
+	/// comparison draws them at it too. None offline, where r-object's default stands.
+	pub gui_scale: Option<f32>,
 }
 
 fn fnv(bytes: &[u8], seed: u64) -> u64 {
@@ -397,7 +400,7 @@ impl<'a> CaptureSession<'a> {
 	pub fn offline(model: &[u8], identity: &str) -> Self {
 		let model_key = fnv(model, fnv(identity.as_bytes(), 0));
 		let materials_2022 = identity.rsplit('|').next().is_none_or(|materials| materials.trim() != "pre2022");
-		Self { studio: None, width: 1644, height: 1116, model_key, lighting_key: 0, reuse: true, reused: 0, materials_2022 }
+		Self { studio: None, width: 1644, height: 1116, model_key, lighting_key: 0, reuse: true, reused: 0, materials_2022, gui_scale: None }
 	}
 
 	/// Uploads `model` (binary rbxm) into the capture place's `Workspace.RObjectCapture`.
@@ -451,7 +454,8 @@ return provider.RequestQueueSize",
 		let materials = studio.luau(&format!("return tostring(workspace:GetAttribute(\"{}\"))", super::place::MATERIALS_ATTRIBUTE)).unwrap_or_default();
 		let model_key = fnv(model, fnv(format!("{version}|{materials}").as_bytes(), 0));
 		let materials_2022 = materials.trim() != "pre2022";
-		Self { studio: Some(studio), width, height, model_key, lighting_key: 0, reuse: std::env::var("R_OBJECT_RECAPTURE").is_err(), reused: 0, materials_2022 }
+		let gui_scale = studio.window().ok().map(|window| window.dpi as f32 / 96.0);
+		Self { studio: Some(studio), width, height, model_key, lighting_key: 0, reuse: std::env::var("R_OBJECT_RECAPTURE").is_err(), reused: 0, materials_2022, gui_scale }
 	}
 
 	/// Puts the capture Studio's window back to the capture viewport; the viewport's size in physical
@@ -778,6 +782,15 @@ pub fn run(renderer: &Renderer, options: &CompareOptions) -> Result<CompareRepor
 	Ok(report)
 }
 
+/// The view r-object draws against a capture: at the capture's size, over the sky, and with GUIs at the capture Studio's
+/// DPI scale (`studio_gui_scale`) unless the view asks for its own. Studio sizes a BillboardGui's offsets and lays a
+/// SurfaceGui out by the DPI scale of the screen its window is on, not by the image's height: r-object's default
+/// (`height / 744`, 1.5 at 1116) drew a 200 x 50 BillboardGui 300 pixels wide against a 96 dpi Studio's 200.
+#[cfg(any(windows, test))]
+pub(super) fn compared_view(view: &ViewRequest, width: u32, height: u32, lod: Option<crate::lod::Lod>, studio_gui_scale: Option<f32>) -> ViewRequest {
+	ViewRequest { width, height, background: Background::Sky, lod: lod.or(view.lod), gui_scale: view.gui_scale.or(studio_gui_scale), ..view.clone() }
+}
+
 /// Each view captured in Studio and drawn by r-object ([`run`]); the assets r-object missed.
 #[cfg(windows)]
 fn compare_views(renderer: &Renderer, options: &CompareOptions, scene: &scene::Scene, session: &mut CaptureSession, width: u32, height: u32) -> Result<(Vec<ViewReport>, Vec<String>)> {
@@ -785,7 +798,7 @@ fn compare_views(renderer: &Renderer, options: &CompareOptions, scene: &scene::S
 	let mut reports = Vec::new();
 	let mut missing = Vec::new();
 	for view in &options.views {
-		let request = ViewRequest { width, height, background: Background::Sky, lod: options.lod.or(view.view.lod), ..view.view.clone() };
+		let request = compared_view(&view.view, width, height, options.lod, session.gui_scale);
 		let camera = request.camera.place(renderer.framing_bounds(scene), width, height);
 		let studio_start = Instant::now();
 		let (captured, attempts) = session.capture(&camera)?;
@@ -864,5 +877,21 @@ mod tests {
 		let look = -Vec3::from(camera.world.matrix3.z_axis);
 		assert!((from_eye.length() - FOCUS_AHEAD).abs() < 1e-4, "{from_eye:?}");
 		assert!(from_eye.normalize().dot(look) > 0.99999, "{from_eye:?} against the look {look:?}");
+	}
+}
+
+#[cfg(test)]
+mod gui_scale_tests {
+	use super::*;
+
+	/// r-object's side of a comparison draws GUIs at the capture Studio's DPI scale ([`compared_view`]); a view's own scale
+	/// stands, and offline, with no Studio to ask, r-object's default does.
+	#[test]
+	fn a_compared_view_draws_guis_at_the_capture_studios_scale() {
+		let view = ViewRequest::default();
+		assert_eq!(compared_view(&view, 1644, 1116, None, Some(1.0)).gui_scale, Some(1.0));
+		let asked = ViewRequest { gui_scale: Some(2.0), ..ViewRequest::default() };
+		assert_eq!(compared_view(&asked, 1644, 1116, None, Some(1.0)).gui_scale, Some(2.0));
+		assert_eq!(compared_view(&view, 1644, 1116, None, None).gui_scale, None);
 	}
 }

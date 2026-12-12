@@ -46,6 +46,7 @@ To keep comparisons deterministic, `r-object compare` freezes `Beam.TextureSpeed
 - Studio captures are cached in `<state dir>/captures` keyed by model, lighting, camera, resolution, Studio version, and material generation, so reruns only re-render `r-object`.
 - Set `R_OBJECT_RECAPTURE=1` to force fresh Studio captures.
 - Set `R_OBJECT_CAPTURE_OFFLINE="<version>|<materials>"` to replay cached captures without Studio open.
+- `r-object`'s side draws GUIs (`BillboardGui` offsets, `SurfaceGui` layout) at the capture Studio's DPI scale, its window's DPI / 96, as Studio does; replayed offline, at `r-object`'s default (the image's height / 744).
 - `tools/parity.py` runs a fixed benchmark (R15/R6 rigs and four classic catalog items by asset ID). `tools/survey.py` compares many instances from one place. Combine `r-object render --ids` with `tools/analysis/part_errors.py` to rank parts by pixel error.
 
 Before and after each capture, `r-object compare` reads back the capture Studio's camera (`CFrame`, `FieldOfView`, `CameraType`) and fails the capture, without caching it, when Studio has moved it from the camera `r-object` set (more than 0.001 studs, about 0.01° of rotation or 0.001° of field of view): Studio's edit camera can turn the camera toward a stray `Camera.Focus` after the camera script returns. To keep it from doing so, the camera script returns only after Studio has drawn a frame with the camera set (`RunService.RenderStepped`, a second at most): Studio then keeps the camera and moves `Focus` onto its view line.
@@ -61,7 +62,7 @@ Pixel agreement (percentage of pixels within `2/255` / `8/255` of Studio):
 
 ## Calibration experiments
 
-`r-object studio calibrate <experiment>` builds a synthetic test scene in code (swatches, spheres, panels, emitters, lights), captures it in Studio, renders it in `r-object`, and outputs `out/calibrate/<experiment>/<run>/studio.png`, `r-object.png`, and `samples.json` (sampled pixel values at known world points for curve fitting).
+`r-object studio calibrate <experiment>` builds a synthetic test scene in code (swatches, spheres, panels, emitters, lights), captures it in Studio, renders it in `r-object`, and outputs `out/calibrate/<experiment>/<run>/studio.png`, `r-object.png`, and `samples.json` (sampled pixel values at known world points for curve fitting). As in `r-object compare`, `r-object`'s side draws GUIs at the capture Studio's DPI scale (its window's DPI / 96); re-rendered offline (`R_OBJECT_RERENDER=1`), at `r-object`'s default (the image's height / 744).
 
 Available experiment families are registered in `experiment()` in `crates/r-object/src/studio/calibrate.rs`, including `material-*`, `ibl-*`, `sky-*`, `atmosphere-*`, `fog*`, `post-*`, `bloom-*`, `neon-*`, `glass-*`, `light-*`, `lg-*` (light grid), `ao-*`, `shadow-*`, `particle-*`, `beam-*`, `trail-*`, `legacy-*`, `gui-*`, and `forcefield-*`.
 

@@ -37,7 +37,7 @@ use super::timeline::{self, Captured, Marker, Timeline};
 use super::{Experiment, Run};
 use crate::output;
 use crate::render::camera::{Camera, CameraSpec};
-use crate::render::{Background, Renderer, ViewRequest};
+use crate::render::Renderer;
 use crate::scene::build::ModelBuilder;
 use crate::scene::environment::{PostEffect, Sky};
 use crate::scene::playback::Playback;
@@ -882,6 +882,7 @@ fn run_batch(renderer: &Renderer, studio: Option<&mut CaptureStudio>, spec: &Spe
 	let timeline = Timeline { playback: Playback { time: last, ..batch.playback.clone() }, duration: last + 0.3 };
 	let labels: Vec<String> = spec.moments.iter().map(|moment| format!("t{moment}")).collect();
 	let mut materials_2022 = true;
+	let mut gui_scale = None;
 	let frames: Vec<(Vec<u8>, Captured)> = match studio {
 		Some(studio) => {
 			let document = scene::load::read_bytes(bytes)?;
@@ -890,6 +891,7 @@ fn run_batch(renderer: &Renderer, studio: Option<&mut CaptureStudio>, spec: &Spe
 			let script = timeline::runner(&timeline, &document, key, &marker, batch.environment.exposure_compensation)?;
 			let mut session = CaptureSession::start_settled(studio, bytes, 500)?;
 			materials_2022 = session.materials_2022;
+			gui_scale = session.gui_scale;
 			session.set_environment(&batch.environment)?;
 			let studio = session.studio.as_deref_mut().context("vfx-sweep: no Studio")?;
 			check_assets(studio, directory);
@@ -937,7 +939,7 @@ return #moved"))?;
 			frames
 		}
 	};
-	let request = ViewRequest { width, height, camera: batch.camera.spec(), background: Background::Sky, ..Default::default() };
+	let request = super::captured_view(&batch.camera, width, height, gui_scale);
 	let marker = timeline::marker_rect(&batch.camera, width, height);
 	{
 		let ground = scene::extract::extract(&scene::load::read_bytes(bytes)?).parts.into_iter().filter(|part| part.path == format!("{ROOT}.{GROUND}")).collect();
