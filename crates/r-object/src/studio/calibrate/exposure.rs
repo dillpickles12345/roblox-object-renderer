@@ -600,6 +600,10 @@ pub fn run(renderer: &Renderer, experiment: Experiment, exposure: &Exposure, out
 	let exposure = &exposure;
 	let bounds = scene::extract::extract(&scene::load::read_bytes(&bytes)?).framing_bounds();
 	let mut studio = if rerender { None } else { Some(CaptureStudio::connect()?) };
+	// played at edit quality 21, read back, as `r-object compare` captures; put back when the capture Studio drops
+	if let Some(studio) = studio.as_mut() {
+		studio.set_capture_quality(None)?;
+	}
 	let mut session = match studio.as_mut() {
 		Some(studio) => CaptureSession::start(studio, &bytes)?,
 		None => CaptureSession::offline(&bytes, ""),

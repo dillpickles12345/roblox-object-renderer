@@ -993,7 +993,10 @@ pub fn run(renderer: &Renderer, spec: &Spec, out: &Path) -> Result<()> {
 	}
 	let batches = plan(spec, out)?;
 	let measured = if spec.effects.is_empty() && batches.is_empty() { HashMap::new() } else { measure_all(&batches.iter().flat_map(|batch| batch.effects.clone()).collect::<Vec<_>>(), &spec.moments, out)? };
-	let mut studio = Some(CaptureStudio::connect()?);
+	let mut studio = CaptureStudio::connect()?;
+	// played at edit quality 21, read back, as `r-object compare` captures; put back when the capture Studio drops
+	studio.set_capture_quality(None)?;
+	let mut studio = Some(studio);
 	let mut failures = 0;
 	let mut drawing: Option<Renderer> = None;
 	let mut drawn = 0;

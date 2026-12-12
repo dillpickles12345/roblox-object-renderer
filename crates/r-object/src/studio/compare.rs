@@ -255,12 +255,50 @@ return tostring(r.MeshPartDetailLevel) .. \" \" .. tostring(r.EditQualityLevel)"
 	)
 }
 
-/// Puts back the capture Studio's settings [`game_lod_on`] changed.
+/// The edit quality `r-object compare` captures at without levels of detail: r-object draws as Studio does at
+/// its highest quality, and Studio's default, Automatic, draws lower (no neon glow, on an
+/// unfocused window too).
+pub const CAPTURE_QUALITY: u32 = 21;
+
+/// Luau that sets the capture Studio's edit quality to `quality`, the value before kept in `_G`
+/// until [`GAME_LOD_OFF`] puts it back (Studio keeps it for every place it opens); returns the
+/// quality Studio reads back ([`check_quality`]).
+pub fn quality_on(quality: u32) -> String {
+	format!(
+		"local r = settings().Rendering
+_G.RObjectQuality = _G.RObjectQuality or r.EditQualityLevel
+r.EditQualityLevel = {quality}
+return tostring(r.EditQualityLevel)"
+	)
+}
+
+/// The Luau `r-object compare` sets the capture Studio's quality with: as a game draws with levels of
+/// detail ([`game_lod_on`]), else [`CAPTURE_QUALITY`]; and that quality.
+pub fn capture_quality(lod: Option<crate::lod::Lod>) -> (String, u32) {
+	match lod {
+		Some(lod) => (game_lod_on(lod.quality), lod.quality),
+		None => (quality_on(CAPTURE_QUALITY), CAPTURE_QUALITY),
+	}
+}
+
+/// Fails unless what [`quality_on`] or [`game_lod_on`] returned ends in the edit quality `quality`.
+pub fn check_quality(read: &str, quality: u32) -> Result<()> {
+	let expected = format!("Enum.QualityLevel.Level{quality:02}");
+	if read.split_whitespace().last() != Some(expected.as_str()) {
+		bail!("the capture Studio's EditQualityLevel reads {:?} after setting it, not {expected}", read.trim());
+	}
+	Ok(())
+}
+
+/// Puts back the capture Studio's settings [`game_lod_on`] or [`quality_on`] changed.
 pub const GAME_LOD_OFF: &str = "local r = settings().Rendering
 if _G.RObjectDetail then r.MeshPartDetailLevel = _G.RObjectDetail end
 if _G.RObjectQuality then r.EditQualityLevel = _G.RObjectQuality end
 _G.RObjectDetail, _G.RObjectQuality = nil, nil
 return tostring(r.MeshPartDetailLevel) .. \" \" .. tostring(r.EditQualityLevel)";
+
+#[cfg(test)]
+mod quality_tests;
 
 /// The binary model of the instances a document draws (for SerializationService).
 pub fn model_bytes(document: &scene::load::Document) -> Result<Vec<u8>> {
@@ -634,20 +672,15 @@ pub fn run(renderer: &Renderer, options: &CompareOptions) -> Result<CompareRepor
 	scene.materials.use_2022 = session.materials_2022;
 	let (width, height) = (session.width, session.height);
 	// captured as a game draws: keyed apart from full-detail captures of the same model and camera
-	if let Some(lod) = options.lod {
-		let code = game_lod_on(lod.quality);
-		session.key_setup(&code);
-		if let Some(studio) = session.studio.as_deref_mut() {
-			studio.luau(&code).context("setting the capture Studio's levels of detail")?;
-		}
+	if options.lod.is_some() {
+		session.key_setup(&capture_quality(options.lod).0);
 	}
-	let compared = compare_views(renderer, options, &scene, &mut session, width, height);
-	if options.lod.is_some()
-		&& let Some(studio) = session.studio.as_deref_mut()
-	{
-		studio.luau(GAME_LOD_OFF).context("putting back the capture Studio's levels of detail")?;
+	// every capture at a known edit quality, read back (Studio's default, Automatic, draws lower than
+	// r-object), put back when the capture Studio drops
+	if let Some(studio) = session.studio.as_deref_mut() {
+		studio.set_capture_quality(options.lod)?;
 	}
-	let (reports, mut missing) = compared?;
+	let (reports, mut missing) = compare_views(renderer, options, &scene, &mut session, width, height)?;
 	missing.sort();
 	missing.dedup();
 	let report = CompareReport { input: options.input.display().to_string(), out: options.out.clone(), studio: studio_name, views: reports, missing };
