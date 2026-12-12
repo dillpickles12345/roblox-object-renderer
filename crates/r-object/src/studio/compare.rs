@@ -180,7 +180,8 @@ const FOCUS_AHEAD: f32 = 1.0;
 /// and, by the next capture, turns it to look at Camera.Focus from where it stands, so a Focus left elsewhere by
 /// an earlier run turned the capture away from r-object's view (the shapes fixture's default view, Studio 0.750, a
 /// Focus left at (0, 30, 30): 0.08 % of pixels exact, 94.3 % with Focus on the view line). Not at the camera
-/// itself, where r-object's own side keeps its focus (render::view_focus): Studio then turns it another way.
+/// itself, where r-object's own side keeps its focus (render::view_focus): Studio then turns it another way. The
+/// script returns after [`HOLD_CAMERA`].
 pub fn camera_script(camera: &crate::render::camera::Camera) -> String {
 	let c = camera.cframe_components();
 	let focus = camera.eye - Vec3::from(camera.world.matrix3.z_axis) * FOCUS_AHEAD;
@@ -191,10 +192,24 @@ camera.CameraType = Enum.CameraType.Scriptable
 camera.FieldOfView = {}
 camera.CFrame = CFrame.new({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})
 camera.Focus = CFrame.new({}, {}, {})
+{HOLD_CAMERA}
 return 0",
 		camera.fov, c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], c[10], c[11], focus.x, focus.y, focus.z
 	)
 }
+
+/// Luau that ends [`camera_script`]: it returns only after Studio has drawn a frame (RenderStepped) with the camera
+/// Scriptable, or after a second without one. Studio's edit camera takes the camera back when the script returns
+/// (CameraType Fixed); if no frame was drawn in between, it turns the camera to look at Camera.Focus from where it
+/// stands, else it keeps the CFrame and moves Focus onto the view line itself (Studio 0.750, measured: a stray Focus
+/// at (0, 30, 30) turned the camera 42.75° without the wait and 0.00° with it). Focus on the view line alone leaves
+/// that look-at to chance: it can reset the roll of a camera set by CFrame, and far from the origin the f32 step
+/// of a Focus 1 stud ahead can turn the camera past [`camera_moved`]'s tolerance.
+pub const HOLD_CAMERA: &str = r#"local drawn = false
+local connection = game:GetService("RunService").RenderStepped:Once(function() drawn = true end)
+local waited = 0
+while not drawn and waited < 1 do waited += task.wait() end
+connection:Disconnect()"#;
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -556,12 +571,17 @@ return 0")).context("setting the capture lighting")?;
 		let mut attempts = 0;
 		loop {
 			std::thread::sleep(std::time::Duration::from_millis(if attempts == 0 { 700 } else { 400 }));
+			if attempts == 0 {
+				self.check_camera(camera, "before capturing")?;
+			}
 			let (width, height, rgba) = self.studio()?.capture_viewport()?;
 			if (width, height) != (self.width, self.height) {
 				bail!("captured {width}x{height}, expected {}x{}", self.width, self.height);
 			}
 			attempts += 1;
 			if previous.as_ref().is_some_and(|previous| metrics(previous, &rgba).exact_percent >= 99.99) || attempts >= 8 {
+				// not cached when Studio moved the camera while it captured
+				self.check_camera(camera, "after capturing")?;
 				output::write_png(&cached, self.width, self.height, &rgba, true)?;
 				return Ok((rgba, attempts));
 			}
@@ -603,6 +623,15 @@ return 0")).context("setting the capture lighting")?;
 		}
 		Ok(frames)
 	}
+
+	/// Fails when the capture Studio's camera is no longer `camera` ([`camera_moved`]).
+	fn check_camera(&mut self, camera: &crate::render::camera::Camera, when: &str) -> Result<()> {
+		let read = self.studio()?.luau(CAMERA_READBACK).context("reading back the capture Studio's camera")?;
+		if let Some(moved) = camera_moved(camera, &read)? {
+			bail!("the capture Studio's camera {when} is not the one r-object set: {moved}; Studio's edit camera turns it toward Camera.Focus when it takes it back, so the capture would show another view (not cached)");
+		}
+		Ok(())
+	}
 }
 
 /// Writes studio.png and r-object.png into `directory`; with `derived` also diff.png and side-by-side.png,
@@ -630,6 +659,67 @@ pub fn write_comparison(directory: &Path, width: u32, height: u32, studio: &[u8]
 pub fn derived_images() -> bool {
 	std::env::var_os("R_OBJECT_DIFF_IMAGES").is_some_and(|value| value != "0")
 }
+
+/// Luau that reads back the capture Studio's camera: its CFrame's 12 components, FieldOfView and
+/// CameraType ([`camera_moved`]).
+pub const CAMERA_READBACK: &str = r#"local camera = workspace.CurrentCamera
+local values = {camera.CFrame:GetComponents()}
+table.insert(values, camera.FieldOfView)
+for i, value in values do values[i] = string.format("%.9g", value) end
+return table.concat(values, " ") .. " " .. camera.CameraType.Name"#;
+
+/// How far the capture Studio's camera may be from the one set before its capture fails: studs of
+/// position (and this share of the position's distance from the origin), the largest difference in
+/// a rotation matrix entry (about radians: 2e-4 is 0.01°, a sixth of a pixel across 1116 pixels at
+/// 70°), degrees of field of view.
+const CAMERA_POSITION_TOLERANCE: f32 = 1e-3;
+const CAMERA_POSITION_SHARE: f32 = 1e-6;
+const CAMERA_ROTATION_TOLERANCE: f32 = 2e-4;
+const CAMERA_FOV_TOLERANCE: f32 = 1e-3;
+
+/// What [`CAMERA_READBACK`] returned against the camera r-object set: None when they agree, else how
+/// the camera moved. Once a script returns, Studio's edit camera takes the camera back
+/// (CameraType reads Fixed) and can turn it toward Camera.Focus before the capture (Studio 0.750:
+/// a Focus left at (0, 30, 30) turned the capture 42.75° from the camera set): Scriptable and Fixed
+/// pass, other types (a camera that follows a subject) do not.
+pub fn camera_moved(camera: &crate::render::camera::Camera, read: &str) -> Result<Option<String>> {
+	let words: Vec<&str> = read.split_whitespace().collect();
+	let [components @ .., fov, camera_type] = words.as_slice() else {
+		bail!("the capture Studio's camera read back as {read:?}");
+	};
+	if components.len() != 12 {
+		bail!("the capture Studio's camera read back as {read:?}");
+	}
+	let mut got = [0f32; 12];
+	for (value, word) in got.iter_mut().zip(components) {
+		*value = word.parse().with_context(|| format!("the capture Studio's camera read back as {read:?}"))?;
+	}
+	let fov: f32 = fov.parse().with_context(|| format!("the capture Studio's camera read back as {read:?}"))?;
+	let set = camera.cframe_components();
+	let mut moved = Vec::new();
+	let (got_position, set_position) = (Vec3::new(got[0], got[1], got[2]), Vec3::new(set[0], set[1], set[2]));
+	let distance = got_position.distance(set_position);
+	if distance > CAMERA_POSITION_TOLERANCE + CAMERA_POSITION_SHARE * set_position.length() {
+		moved.push(format!("moved {distance:.4} studs"));
+	}
+	let rotation = (3..12).map(|index| (got[index] - set[index]).abs()).fold(0f32, f32::max);
+	if rotation > CAMERA_ROTATION_TOLERANCE {
+		// the look vector is the rotation's negative third column
+		let look = |c: &[f32; 12]| -Vec3::new(c[5], c[8], c[11]).normalize();
+		let angle = look(&got).dot(look(&set)).clamp(-1.0, 1.0).acos().to_degrees();
+		moved.push(format!("turned (look {angle:.2}° away, a rotation entry {rotation:.5} off)"));
+	}
+	if (fov - camera.fov).abs() > CAMERA_FOV_TOLERANCE {
+		moved.push(format!("FieldOfView {fov}, not {}", camera.fov));
+	}
+	if !matches!(*camera_type, "Scriptable" | "Fixed") {
+		moved.push(format!("CameraType {camera_type}"));
+	}
+	Ok((!moved.is_empty()).then(|| moved.join(", ")))
+}
+
+#[cfg(test)]
+mod camera_readback_tests;
 
 #[cfg(windows)]
 pub fn run(renderer: &Renderer, options: &CompareOptions) -> Result<CompareReport> {
